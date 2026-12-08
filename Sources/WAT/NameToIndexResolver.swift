@@ -52,6 +52,10 @@ struct NameMapping<Decl: NamedFieldDecl>: NameToIndexResolver {
         return index
     }
 
+    func index(of name: String) -> Int? {
+        nameToIndex[name]
+    }
+
     func resolveIndex(use: Parser.IndexOrId) throws(WatParserError) -> Int {
         switch use {
         case .id(let id, _):
@@ -261,7 +265,7 @@ struct TypesMap {
                 throw WatParserError("Type mismatch \(found) != \(inline)", location: indexOrId.location)
             }
         }
-        return (found, Int(index))
+        return (inline ?? found, Int(index))
     }
 
     /// Resolves a function type from a type use with an optional inline type
@@ -320,6 +324,10 @@ extension TypesMap: Collection {
                 nameToIndex[name.value] = index
             }
             return index
+        }
+
+        func index(of name: String) -> Int? {
+            nameToIndex[name]
         }
 
         func resolveIndex(use: Parser.IndexOrId) throws(WatParserError) -> Int {

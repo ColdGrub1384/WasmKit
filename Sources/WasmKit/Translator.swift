@@ -560,6 +560,11 @@ struct InstructionTranslator: ~Copyable, InstructionVisitor {
             self.frames.last?.reachable ?? false
         }
 
+        /// The value-stack height where the frame on top of the stack starts.
+        var currentValueStackHeight: Int {
+            self.frames.last?.valueStackHeight ?? 0
+        }
+
         /// Records the fuel region opened by the frame on top of the stack.
         fileprivate mutating func setCurrentFuelRegion(_ region: FuelRegion, enclosing: FuelRegion?) {
             guard !self.frames.isEmpty else { return }
@@ -688,6 +693,15 @@ struct InstructionTranslator: ~Copyable, InstructionVisitor {
             self.slotHeight += type.stackSlotCount
             maxSlotHeight = max(maxSlotHeight, slotHeight)
         }
+        /// The constants on the stack from `height` up, whether or not they
+        /// already have a constant-pool slot.
+        func constants(from height: Int) -> some Sequence<UntypedValue> {
+            values[height...].lazy.compactMap {
+                guard case .const(_, let value) = $0 else { return nil }
+                return value
+            }
+        }
+
         mutating func preserveLocalsOnStack(_ localIndex: LocalIndex) -> [(to: VReg, type: ValueType)] {
             var copyTo: [(to: VReg, type: ValueType)] = []
             for i in 0..<values.count {
@@ -2038,6 +2052,9 @@ struct InstructionTranslator: ~Copyable, InstructionVisitor {
         /// the slot stays written, so it only has to be the last thing in the
         /// buffer, which ``accProducer`` checks.
         private var lastAccAndSlot: AccProducer?
+        // A relinked binary retains its local write when fused with global.set.
+        private var relinkedGlobalUpdate: BinaryEmission?
+        fileprivate var globalUpdateEmission: BinaryEmission? { binaryEmission ?? relinkedGlobalUpdate }
         /// Whether to emit instructions only the direct-threaded dispatcher
         /// implements (`Instruction.isDirectThreadedOnly`), such as the
         /// accumulator forms. Off under token threading, and for a debuggable
@@ -2049,8 +2066,36 @@ struct InstructionTranslator: ~Copyable, InstructionVisitor {
         /// the accumulator on untouched once fused with a following write of
         /// the producer's result.
         private var copyAfterAcc: (producer: AccProducer, source: VReg, dest: VReg, end: MetaProgramCounter)?
+        /// Retained across temporary emissions that a later peephole may rewind.
+        /// Adjacency and label checks are required before consuming this record.
+        private var lastXorMultiply: (operand: Instruction.I64XorShiftMulImmOperand, position: MetaProgramCounter, end: MetaProgramCounter)?
+        fileprivate func xorMultiply(before position: MetaProgramCounter, input: VReg) -> (operand: Instruction.I64XorShiftMulImmOperand, position: MetaProgramCounter)? {
+            guard let prior = lastXorMultiply, prior.end.offsetFromHead == position.offsetFromHead,
+                prior.operand.result == input, canRewind(to: prior.position)
+            else { return nil }
+            return (prior.operand, prior.position)
+        }
+        /// An adjacent arithmetic result and copy eligible for a return fusion.
+        private var lastXorReturnProducer: (operand: Instruction.I64XorShiftImmOperand, position: MetaProgramCounter, end: MetaProgramCounter)?
+        private var lastArithmeticReturn: (operand: Instruction.I64XorShiftReturnOperand, position: MetaProgramCounter, end: MetaProgramCounter)?
+        fileprivate var arithmeticReturn: (operand: Instruction.I64XorShiftReturnOperand, position: MetaProgramCounter)? {
+            guard let value = lastArithmeticReturn, value.end.offsetFromHead == insertingPC.offsetFromHead,
+                canRewind(to: value.position)
+            else { return nil }
+            return (value.operand, value.position)
+        }
+        /// The last emitted copy instruction, for fusing it into a following
+        /// `return` or internal call.
+        private var lastReturnCopy: (instruction: Instruction, position: MetaProgramCounter, end: MetaProgramCounter)?
+        fileprivate var returnCopy: (instruction: Instruction, position: MetaProgramCounter)? {
+            guard let copy = lastReturnCopy, copy.end.offsetFromHead == insertingPC.offsetFromHead,
+                canRewind(to: copy.position)
+            else { return nil }
+            return (copy.instruction, copy.position)
+        }
         /// The last emitted single copy, for pairing it with the next one.
         private var lastCopy: (source: VReg, dest: VReg, position: MetaProgramCounter, end: MetaProgramCounter)?
+        fileprivate var xorShift: (result: VReg, input: VReg, shift: UInt16, position: MetaProgramCounter, end: MetaProgramCounter)?
         /// The highest offset any label has been pinned at.
         ///
         /// Rewinding the instruction buffer past a pinned label would silently
@@ -2246,11 +2291,19 @@ struct InstructionTranslator: ~Copyable, InstructionVisitor {
                 }
             #endif
             trace("rewind: \(instructions.count) -> \(position.offsetFromHead)")
+            if let prior = lastXorMultiply, prior.end.offsetFromHead > position.offsetFromHead {
+                lastXorMultiply = nil
+            }
             instructions.removeLast(instructions.count - position.offsetFromHead)
             resetLastEmission()
             lastAccAndSlot = nil
+            relinkedGlobalUpdate = nil
             copyAfterAcc = nil
             lastCopy = nil
+            lastReturnCopy = nil
+            lastArithmeticReturn = nil
+            lastXorReturnProducer = nil
+            xorShift = nil
         }
 
         /// Records a single copy just emitted at `position`.
@@ -2308,8 +2361,24 @@ struct InstructionTranslator: ~Copyable, InstructionVisitor {
             if let relinkedResult = lastEmission.relinkedResult, relinkedResult != value {
                 return false
             }
+            if let candidate = binaryEmission {
+                let op = candidate.operation
+                relinkedGlobalUpdate = BinaryEmission(
+                    position: candidate.position, end: candidate.end,
+                    operation: BinaryOperation(
+                        type: op.type, op: op.op, lhs: op.lhs, rhs: op.rhs,
+                        result: newResult, rhsConstant: op.rhsConstant), prefix: candidate.prefix)
+            }
+            lastXorReturnProducer = nil
             let newInstruction = resultRelink(newResult)
             assign(at: lastEmission.position.offsetFromHead, newInstruction)
+            if let prior = lastXorMultiply, prior.position.offsetFromHead == lastEmission.position.offsetFromHead {
+                if case .i64XorShiftMulImm(let operand) = newInstruction {
+                    lastXorMultiply = (operand, prior.position, prior.end)
+                } else {
+                    lastXorMultiply = nil
+                }
+            }
             if emitsDirectOnlyInstructions, let form = lastAcc?.producer, form.hasAccAndSlotForm {
                 lastAccAndSlot = AccProducer(
                     position: lastEmission.position, end: lastEmission.end, form: form.relinked(to: newResult), keepsSlot: true)
@@ -2348,12 +2417,37 @@ struct InstructionTranslator: ~Copyable, InstructionVisitor {
             fusable: (condition: FusableCondition, result: VReg, start: MetaProgramCounter?)? = nil,
             binary: BinaryOperation? = nil
         ) {
+            relinkedGlobalUpdate = nil
             let position = insertingPC
             trace("emitInstruction: \(instruction)")
             emitSlot(headSlot(of: instruction))
             var slots: [CodeSlot] = []
             instruction.emitImmediate(to: { slots.append($0) })
             for slot in slots { emitSlot(slot) }
+            if case .i64XorShiftMulImm(let operand) = instruction {
+                lastXorMultiply = (operand, position, insertingPC)
+            }
+            let producer = lastXorReturnProducer
+            lastXorReturnProducer = nil
+            if case .i64XorShiftImm(let operand) = instruction {
+                lastXorReturnProducer = (operand, position, insertingPC)
+            }
+            lastArithmeticReturn = nil
+            if case .copyStack(let copy) = instruction, let producer,
+                producer.end.offsetFromHead == position.offsetFromHead,
+                copy.source == LVReg(producer.operand.result), canRewind(to: producer.position)
+            {
+                lastArithmeticReturn = (
+                    .init(
+                        result: producer.operand.result, input: producer.operand.input, shift: producer.operand.shift, dest: copy.dest
+                    ), producer.position, insertingPC
+                )
+            }
+            switch instruction {
+            case .copyStack(let operand): lastReturnCopy = (.returnCopy(operand), position, insertingPC)
+            case .copyStack2(let operand): lastReturnCopy = (.returnCopy2(operand), position, insertingPC)
+            default: lastReturnCopy = nil
+            }
             self.lastEmission = LastEmission(
                 position: position, end: insertingPC,
                 resultRelink: resultRelink,
@@ -2577,36 +2671,73 @@ struct InstructionTranslator: ~Copyable, InstructionVisitor {
 
     struct ConstSlots {
         private(set) var values: [UntypedValue]
-        private var indexByValue: [UntypedValue: Int]
+        /// The slot of each reserved constant, or ``unallocated`` until it gets one.
+        private var slotByValue: [UntypedValue: Int]
         let stackLayout: StackLayout
 
         init(stackLayout: StackLayout) {
             self.values = []
-            self.indexByValue = [:]
+            self.slotByValue = [:]
             self.stackLayout = stackLayout
         }
 
-        /// Constants that may still be given a slot. Capped at the pool size, so
-        /// ``allocate(_:)`` cannot run out.
-        private var reserved: Set<UntypedValue> = []
+        private static var unallocated: Int { -1 }
+
+        /// The reserved constants without a slot, plus any allocated since the
+        /// last release, which drops them.
+        private var pendingValues: [UntypedValue] = []
+        /// The reserved constants without a slot. Together with ``values``,
+        /// capped at the pool size, so ``allocate(_:)`` cannot run out.
+        private var pendingCount = 0
 
         /// Reserves pool space for `value`; `false` when the pool is full.
         mutating func reserve(_ value: UntypedValue) -> Bool {
             // NOTE: Share the same const slot for exactly the same bit pattern
             // values even having different types
-            if reserved.contains(value) { return true }
-            guard reserved.count < stackLayout.constantSlotSize else { return false }
-            reserved.insert(value)
+            if slotByValue[value] != nil { return true }
+            guard values.count + pendingCount < stackLayout.constantSlotSize else { return false }
+            slotByValue[value] = Self.unallocated
+            pendingValues.append(value)
+            pendingCount += 1
             return true
+        }
+
+        var hasPendingReservations: Bool { pendingCount > 0 }
+
+        /// Releases the reservations of constants that are not in `live`.
+        ///
+        /// `live` must hold every unallocated constant that may still be
+        /// allocated, so call this only between operators, with no popped value
+        /// source in flight. Outside the value stack, only a fused binary
+        /// operation's `rhsConstant` holds a constant, and it reserves again
+        /// before allocating.
+        mutating func releasePendingReservations(keeping live: some Sequence<UntypedValue>) {
+            var kept = 0
+            for i in pendingValues.indices {
+                let value = pendingValues[i]
+                guard slotByValue[value] == Self.unallocated else { continue }
+                if live.contains(value) {
+                    pendingValues[kept] = value
+                    kept += 1
+                } else {
+                    slotByValue[value] = nil
+                }
+            }
+            pendingValues.removeLast(pendingValues.count - kept)
+            pendingCount = kept
         }
 
         /// The slot of a reserved constant, assigned on first use.
         mutating func allocate(_ value: UntypedValue) -> Int {
-            if let allocated = indexByValue[value] { return allocated }
-            assert(reserved.contains(value), "allocating a constant that was never reserved")
+            let slot = slotByValue[value]
+            if let slot, slot != Self.unallocated { return slot }
+            assert(slot != nil, "allocating a constant that was never reserved")
             let constSlotIndex = values.count
+            // A slot past the pool would overlap the locals.
+            precondition(constSlotIndex < stackLayout.constantSlotSize, "constant pool overflow")
+            if slot != nil { pendingCount -= 1 }
             values.append(value)
-            indexByValue[value] = constSlotIndex
+            slotByValue[value] = constSlotIndex
             return constSlotIndex
         }
     }
@@ -3125,6 +3256,20 @@ struct InstructionTranslator: ~Copyable, InstructionVisitor {
         }
         return emittedCopy
     }
+    private mutating func emitReturnInstruction() {
+        if !module.isDebuggable, let arithmetic = iseqBuilder.arithmeticReturn {
+            iseqBuilder.rewind(to: arithmetic.position)
+            rewindInstructionMapping(to: arithmetic.position)
+            emit(.i64XorShiftReturn(arithmetic.operand))
+        } else if !module.isDebuggable, let copy = iseqBuilder.returnCopy {
+            iseqBuilder.rewind(to: copy.position)
+            rewindInstructionMapping(to: copy.position)
+            emit(copy.instruction)
+        } else {
+            emit(._return(.init()))
+        }
+    }
+
     private mutating func translateReturn() throws(WasmKitError) {
         if isIntercepting {
             // Emit `onExit` instruction before every `return` instruction
@@ -3138,10 +3283,17 @@ struct InstructionTranslator: ~Copyable, InstructionVisitor {
             emit(.catchHandlersEnd(Instruction.CatchHandlersEndOperand(count: handlersToUnwind)))
         }
         try visitReturnLike()
-        let oldPC = iseqBuilder.insertingPC
-        iseqBuilder.emit(._return(.init()))
-        self.updateInstructionMapping(from: oldPC)
+        emitReturnInstruction()
     }
+    /// Emits the return a tail call to a host function continues with.
+    ///
+    /// A tail call to a Wasm function jumps to the callee, but one to a host function returns to
+    /// the instruction after it, in the frame the call moved, which then has to return. The code
+    /// after a tail call is otherwise unreachable, so nothing else follows it there.
+    private mutating func emitReturnAfterHostTailCall() {
+        emit(._return(.init()))
+    }
+
     private mutating func markUnreachable() throws(WasmKitError) {
         try controlStack.markUnreachable()
         let currentFrame = try controlStack.currentFrame()
@@ -3190,9 +3342,7 @@ struct InstructionTranslator: ~Copyable, InstructionVisitor {
         // Check dangling labels
         try iseqBuilder.assertDanglingLabels()
 
-        let oldPC = iseqBuilder.insertingPC
-        iseqBuilder.emit(._return(.init()))
-        self.updateInstructionMapping(from: oldPC)
+        emitReturnInstruction()
         // The function body's region closes here rather than in `visitEnd`, which returns for the
         // root frame without popping it.
         if let region = fuelRegion {
@@ -3791,6 +3941,18 @@ struct InstructionTranslator: ~Copyable, InstructionVisitor {
                 return
             }
             if let producer = accConditionProducer(accCandidate, condition: condition) {
+                if case .binaryImm(.i32, .add, let lhs, let imm, let result) = producer.form {
+                    iseqBuilder.rewind(to: producer.position)
+                    self.rewindInstructionMapping(to: producer.position)
+                    let oldPC = iseqBuilder.insertingPC
+                    iseqBuilder.emitWithLabel(Instruction.i32AddImmBrIf, frame.continuation) { _, selfPC, continuation in
+                        Instruction.I32AddImmBrIfOperand(
+                            result: result, lhs: lhs, imm: imm,
+                            offset: Int32(continuation.offsetFromHead - selfPC.offsetFromHead))
+                    }
+                    self.updateInstructionMapping(from: oldPC)
+                    return
+                }
                 rewindProducerIntoAccumulator(producer)
                 let oldPC = iseqBuilder.insertingPC
                 iseqBuilder.emitWithLabel(Instruction.brIfAcc, frame.continuation) { _, selfPC, continuation in
@@ -4094,7 +4256,31 @@ struct InstructionTranslator: ~Copyable, InstructionVisitor {
             }
             spAddend = LVReg(slotIndex: spAddendSlotIndex)
             if module.isSameInstance(wasm.instance) {
-                emit(.compilingCall(Instruction.CallOperand(callee: callee, arguments: arguments, spAddend: spAddend)))
+                let call = Instruction.CallOperand(callee: callee, arguments: arguments, spAddend: spAddend)
+                if !module.isDebuggable, let copy = iseqBuilder.returnCopy {
+                    let fused: Instruction?
+                    switch copy.instruction {
+                    case .returnCopy(let operand):
+                        fused = .compilingCopyCall(
+                            .init(
+                                source: operand.source, dest: operand.dest,
+                                rawCallee: call.rawCallee, arguments: arguments, spAddend: spAddend))
+                    case .returnCopy2(let operand):
+                        fused = .compilingCopy2Call(
+                            .init(
+                                source0: operand.source0, dest0: operand.dest0,
+                                source1: operand.source1, dest1: operand.dest1,
+                                rawCallee: call.rawCallee, arguments: arguments, spAddend: spAddend))
+                    default: fused = nil
+                    }
+                    if let fused {
+                        iseqBuilder.rewind(to: copy.position)
+                        rewindInstructionMapping(to: copy.position)
+                        emit(fused)
+                        return
+                    }
+                }
+                emit(.compilingCall(call))
                 return
             }
         }
@@ -4147,6 +4333,7 @@ struct InstructionTranslator: ~Copyable, InstructionVisitor {
         }
         let (arguments, frameBase) = try popReturnCallArguments(calleeType: calleeType)
         emit(.returnCall(Instruction.ReturnCallOperand(callee: callee, arguments: arguments, frameBase: frameBase)))
+        if !callee.isWasm { emitReturnAfterHostTailCall() }
         try markUnreachable()
     }
 
@@ -4178,6 +4365,7 @@ struct InstructionTranslator: ~Copyable, InstructionVisitor {
             frameBase: frameBase
         )
         emit(.returnCallIndirect(operand))
+        emitReturnAfterHostTailCall()
         try markUnreachable()
     }
 
@@ -4578,12 +4766,41 @@ struct InstructionTranslator: ~Copyable, InstructionVisitor {
     }
     mutating func visitGlobalSet(globalIndex: UInt32) throws(WasmKitError) -> Output {
         let type = try module.globalType(globalIndex)
+        let producer = iseqBuilder.accProducer
+        let update = iseqBuilder.globalUpdateEmission
         guard let value = try popVRegOperand(type) else { return }
         guard let global = module.resolveGlobal(globalIndex) else {
             // Skip actual code emission if validation-only mode
             return
         }
         try validator.validateGlobalSet(global.globalType)
+        if type == .i32, let update, update.operation.type == .i32,
+            update.operation.result == value, update.operation.rhsConstant == nil,
+            update.operation.op == .add || update.operation.op == .sub,
+            case .globalGet(.i32, let sourceGlobal, let sourceResult) = update.prefix,
+            sourceGlobal.bitPattern == global.bitPattern, sourceResult == update.operation.lhs,
+            update.end.offsetFromHead - update.position.offsetFromHead == 4,
+            iseqBuilder.canRewind(to: update)
+        {
+            iseqBuilder.rewind(to: update.position)
+            rewindInstructionMapping(to: update.position)
+            let operand = Instruction.I32GlobalAddSetOperand(rawGlobal: UInt64(UInt(bitPattern: global.bitPattern)), result: value, rhs: update.operation.rhs)
+            if update.operation.op == .add {
+                emit(.i32GlobalAddSet(operand))
+            } else {
+                emit(.i32GlobalSubSet(operand))
+            }
+            return
+        }
+        if type == .i32, let producer,
+            case .binaryImm(.i32, .add, let lhs, let imm, let result) = producer.form,
+            result == value, iseqBuilder.canRewind(to: producer)
+        {
+            iseqBuilder.rewind(to: producer.position)
+            rewindInstructionMapping(to: producer.position)
+            emit(.i32AddImmGlobalSet(.init(rawGlobal: UInt64(UInt(bitPattern: global.bitPattern)), result: result, lhs: lhs, imm: imm)))
+            return
+        }
         let operand = Instruction.GlobalAndVRegOperand(reg: LLVReg(value), global: global)
         emit(type == .v128 ? .globalSetV128(operand) : .globalSet(operand))
     }
@@ -4739,6 +4956,18 @@ struct InstructionTranslator: ~Copyable, InstructionVisitor {
         let pointer = try popVRegOperand(.address(isMemory64: false))
         let result = valueStack.push(load.type)
         guard let pointer else { return }
+        if load == .i32Load, let accCandidate,
+            case .binaryImm(.i32, .add, let lhs, let imm, let address) = accCandidate.form,
+            address == pointer, iseqBuilder.canRewind(to: accCandidate)
+        {
+            iseqBuilder.rewind(to: accCandidate.position)
+            rewindInstructionMapping(to: accCandidate.position)
+            let make = { (result: VReg) in
+                Instruction.i32AddImmLoad(.init(lhs: lhs, pointer: pointer, result: result, imm: imm, offset: offset))
+            }
+            emit(make(result), resultRelink: { newResult in make(newResult) })
+            return
+        }
         if let accCandidate, accCandidate.form.type == .i32, accCandidate.form.result == pointer,
             accCandidate.producing(into: .integer) != nil, iseqBuilder.canRewind(to: accCandidate)
         {
@@ -4765,12 +4994,20 @@ struct InstructionTranslator: ~Copyable, InstructionVisitor {
             emit(make(result), resultRelink: { newResult in make(newResult) })
             return
         }
-        emit(
-            forms.plain(Instruction.LoadOperand(offset: UInt64(offset), pointer: pointer, result: result)),
-            resultRelink: { newResult in
-                forms.plain(Instruction.LoadOperand(offset: UInt64(offset), pointer: pointer, result: newResult))
-            }
-        )
+        if load == .i32Load {
+            emit(
+                .i32LoadMemory32(.init(pointer: pointer, result: result, offset: offset)),
+                resultRelink: { newResult in
+                    .i32LoadMemory32(.init(pointer: pointer, result: newResult, offset: offset))
+                })
+        } else {
+            emit(
+                forms.plain(Instruction.LoadOperand(offset: UInt64(offset), pointer: pointer, result: result)),
+                resultRelink: { newResult in
+                    forms.plain(Instruction.LoadOperand(offset: UInt64(offset), pointer: pointer, result: newResult))
+                }
+            )
+        }
         iseqBuilder.recordAcc(AccRecords(producer: .load(load, pointer: pointer, offset: offset, result: result)))
     }
 
@@ -5149,14 +5386,9 @@ struct InstructionTranslator: ~Copyable, InstructionVisitor {
         let isMemory64 = try beginMemoryAccess(memarg.memory)
         defer { endMemoryAccess(memarg.memory) }
         guard let opcode = SIMDOpcode.fromSimdMemLane(simdMemLane) else { preconditionFailure("missing SIMDOpcode mapping: \(simdMemLane)") }
-        let naturalAlignment: Int
-        let laneCount: UInt8
-        switch simdMemLane {
-        case .v128Load8Lane, .v128Store8Lane: (naturalAlignment, laneCount) = (0, 16)
-        case .v128Load16Lane, .v128Store16Lane: (naturalAlignment, laneCount) = (1, 8)
-        case .v128Load32Lane, .v128Store32Lane: (naturalAlignment, laneCount) = (2, 4)
-        case .v128Load64Lane, .v128Store64Lane: (naturalAlignment, laneCount) = (3, 2)
-        }
+        let naturalAlignment = simdMemLane.naturalAlignment
+        // A lane is as wide as the memory access, `1 << naturalAlignment` bytes of the 16.
+        let laneCount = UInt8(16 >> naturalAlignment)
         if lane >= laneCount {
             throw WasmKitError(message: .invalidLaneIndex(lane: lane, laneCount: laneCount))
         }
@@ -5194,13 +5426,29 @@ struct InstructionTranslator: ~Copyable, InstructionVisitor {
         }
     }
 
+    /// The most values above the current frame that a failed constant
+    /// reservation scans to release the stale ones. Bounds the translation
+    /// cost per constant; unrelated to the pool size.
+    private static var maxReservationReclaimScan: Int { 128 }
+
     private mutating func visitConst(_ type: ValueType, _ value: Value) {
         // A constant is pushed without emitting anything. The consumer decides
         // how it materializes: as an instruction immediate, or, when read as a
         // register, as a constant-pool slot. When the pool cannot take another
         // constant, it is written to its stack slot here instead.
         let value = UntypedValue(value)
-        if constantSlots.reserve(value) {
+        var reserved = constantSlots.reserve(value)
+        if !reserved, constantSlots.hasPendingReservations {
+            // Constants consumed as immediates or dropped keep their reservation
+            // until here. Entering a block materializes the whole stack, so only
+            // the current frame's values can still be constants.
+            let frameHeight = controlStack.currentValueStackHeight
+            if valueStack.valueHeight - frameHeight <= Self.maxReservationReclaimScan {
+                constantSlots.releasePendingReservations(keeping: valueStack.constants(from: frameHeight))
+                reserved = constantSlots.reserve(value)
+            }
+        }
+        if reserved {
             valueStack.pushConst(value, type: type)
             iseqBuilder.dropResultRelink()
             return
@@ -5308,6 +5556,7 @@ struct InstructionTranslator: ~Copyable, InstructionVisitor {
         }
         let (arguments, frameBase) = try popReturnCallArguments(calleeType: calleeType)
         emit(.returnCallRef(Instruction.ReturnCallRefOperand(callee: callee, arguments: arguments, frameBase: frameBase)))
+        emitReturnAfterHostTailCall()
         try markUnreachable()
     }
 
@@ -5600,6 +5849,7 @@ struct InstructionTranslator: ~Copyable, InstructionVisitor {
         // Captured before `popOperand`, which resets the last emission.
         let candidate = iseqBuilder.binaryEmission
         let accCandidate = iseqBuilder.accProducer
+        let xorShift = iseqBuilder.xorShift
         // Popped as sources, so that a constant operand gets a pool slot only
         // when no immediate form takes it.
         let rhsSource = try popOperand(type)
@@ -5611,7 +5861,67 @@ struct InstructionTranslator: ~Copyable, InstructionVisitor {
         let lhsProduced = lhsSource.stackRegister
         let rhsProduced = rhsSource.stackRegister
 
+        if type == .i64, op == .mul, let xorShift,
+            xorShift.end.offsetFromHead == iseqBuilder.insertingPC.offsetFromHead,
+            iseqBuilder.canRewind(to: xorShift.position)
+        {
+            let other: ValueSource? =
+                xorShift.result == lhsProduced && xorShift.result != rhsProduced
+                ? rhsSource
+                : (xorShift.result == rhsProduced && xorShift.result != lhsProduced ? lhsSource : nil)
+            if let other {
+                let multiplier = ensureOnVReg(other)
+                if !module.isDebuggable,
+                    let prior = iseqBuilder.xorMultiply(before: xorShift.position, input: xorShift.input)
+                {
+                    iseqBuilder.rewind(to: prior.position)
+                    self.rewindInstructionMapping(to: prior.position)
+                    let make = { (result: VReg) in
+                        Instruction.i64XorShiftMulPair(
+                            .init(
+                                result: result, intermediate: prior.operand.result,
+                                input: prior.operand.input, multiplier0: prior.operand.multiplier, multiplier1: multiplier,
+                                shift0: prior.operand.shift, shift1: xorShift.shift))
+                    }
+                    emit(make(result), resultRelink: make)
+                    return
+                }
+                iseqBuilder.rewind(to: xorShift.position)
+                self.rewindInstructionMapping(to: xorShift.position)
+                emit(
+                    .i64XorShiftMulImm(.init(result: result, input: xorShift.input, multiplier: multiplier, shift: xorShift.shift)),
+                    resultRelink: { newResult in
+                        .i64XorShiftMulImm(.init(result: newResult, input: xorShift.input, multiplier: multiplier, shift: xorShift.shift))
+                    })
+                return
+            }
+        }
+
         if let candidate, candidate.operation.type == type, iseqBuilder.canRewind(to: candidate) {
+            if type == .i64, op == .xor, candidate.operation.op == .shrU,
+                let constant = candidate.operation.rhsConstant
+            {
+                let produced = candidate.operation
+                let other: ValueSource? =
+                    produced.result == lhsProduced && produced.result != rhsProduced
+                    ? rhsSource
+                    : (produced.result == rhsProduced && produced.result != lhsProduced ? lhsSource : nil)
+                if let other, existingSlot(of: other) == produced.lhs {
+                    let shift = UInt16(constant.storage & 63)
+                    iseqBuilder.rewind(to: candidate.position)
+                    self.rewindInstructionMapping(to: candidate.position)
+                    if let prefix = candidate.prefix { emit(prefix.plain) }
+                    let position = iseqBuilder.insertingPC
+                    emit(
+                        .i64XorShiftImm(.init(result: result, input: produced.lhs, shift: UInt32(shift))),
+                        resultRelink: { newResult in
+                            .i64XorShiftImm(.init(result: newResult, input: produced.lhs, shift: UInt32(shift)))
+                        })
+                    iseqBuilder.xorShift = (result, produced.lhs, shift, position, iseqBuilder.insertingPC)
+                    return
+                }
+            }
+
             let produced = candidate.operation
             // `z` must not be the intermediate itself: its slot is no longer
             // written once the producer is rewound away.

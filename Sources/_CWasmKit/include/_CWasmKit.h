@@ -6,9 +6,16 @@
 // <stdint.h> must precede <stdatomic.h>: some bare-metal C libraries (newlib)
 // declare the atomic typedefs in terms of int_least8_t and friends without
 // including <stdint.h> themselves.
+#if !(defined(_MSC_VER) && !defined(__clang__))
 #include <stdatomic.h>
+#endif
 
 #include "Platform.h"
+
+// MSVC's C compiler has no `__atomic` builtins, and its <stdatomic.h> needs
+// `/experimental:c11atomics`. These helpers are only called from Swift, which
+// imports this header through Clang.
+#if !(defined(_MSC_VER) && !defined(__clang__))
 
 // MARK: - Hardware Atomic Operations for Wasm Shared Memory
 
@@ -70,6 +77,8 @@ static inline uint64_t wasmkit_epoch_load(const uint64_t *WASMKIT_NONNULL counte
 static inline void wasmkit_epoch_increment(uint64_t *WASMKIT_NONNULL counter) {
     __atomic_fetch_add(counter, 1, __ATOMIC_RELAXED);
 }
+
+#endif
 
 // MARK: - Execution Parameters
 // See ExecutionContext.swift for more information about each execution
@@ -192,6 +201,23 @@ static inline void *WASMKIT_NULLABLE wasmkit_alloc_zeroed(size_t byteCount) {
     }
     __builtin_memset(ptr, 0, size);
     return ptr;
+#endif
+}
+
+/// Resizes storage from ``wasmkit_alloc_zeroed`` to `byteCount` bytes, keeping
+/// its contents, or returns NULL and leaves `ptr` as it was. The bytes past the
+/// old size are NOT zeroed. Always NULL without a hosted C library, whose
+/// callers fall back to allocating and copying.
+///
+/// For a large block the allocator can usually extend it in place or move its
+/// pages rather than copy them, which allocating anew and copying cannot.
+static inline void *WASMKIT_NULLABLE wasmkit_realloc(void *WASMKIT_NONNULL ptr, size_t byteCount) {
+#ifdef WASMKIT_HOSTED_LIBC
+    return realloc(ptr, byteCount ? byteCount : 1);
+#else
+    (void)ptr;
+    (void)byteCount;
+    return 0;
 #endif
 }
 

@@ -26,7 +26,7 @@
         }
 
         /// Parse a value given its expected type
-        public mutating func parse(type: ComponentDefValType) throws(WAVEParserError) -> ComponentValue {
+        package mutating func parse(type: ComponentDefValType) throws(WAVEParserError) -> ComponentValue {
             switch type {
             case .inlined(.primitive(let prim)):
                 return try parsePrimitive(prim)
@@ -54,7 +54,7 @@
         }
 
         /// Parse a value with a type resolver for composite types
-        public mutating func parse(
+        package mutating func parse(
             type: ComponentDefValType,
             resolver: (ComponentTypeIndex) throws -> ComponentDefValType
         ) throws -> ComponentValue {
@@ -627,11 +627,11 @@
                         guard case .rightParen = close else {
                             throw WAVEParserError("expected ')'", span: close.span)
                         }
-                        return .result(ok: payload, error: nil)
+                        return .resultOk(payload)
                     }
                     // No payload - ok type might be unit
                 }
-                return .result(ok: nil, error: nil)
+                return .resultOk(nil)
             case .err:
                 _ = try lexer.next()
                 if let errType = errType {
@@ -643,11 +643,10 @@
                         guard case .rightParen = close else {
                             throw WAVEParserError("expected ')'", span: close.span)
                         }
-                        return .result(ok: nil, error: payload)
+                        return .resultErr(payload)
                     }
                 }
-                // Use empty tuple as marker for err case with no payload
-                return .result(ok: nil, error: .tuple([]))
+                return .resultErr(nil)
             default:
                 // Flat form - must have ok type that's not option or result
                 guard let okType = okType else {
@@ -660,7 +659,7 @@
                     throw WAVEParserError("result<result> requires explicit 'ok(...)' syntax", span: token.span)
                 }
                 let payload = try parse(type: okType, resolver: resolver)
-                return .result(ok: payload, error: nil)
+                return .resultOk(payload)
             }
         }
 
@@ -766,7 +765,7 @@
         ///   - params: The parameter types to parse, in order
         ///   - resolver: A function to resolve type indices to concrete types
         /// - Returns: The parsed argument values
-        public mutating func parseArguments(
+        package mutating func parseArguments(
             params: [ComponentDefValType],
             resolver: @escaping (ComponentTypeIndex) throws -> ComponentDefValType
         ) throws -> [ComponentValue] {

@@ -69,14 +69,14 @@ import WasmTypes
         let memory = TestSupport.TestGuestMemory()
         let input = UnsafeGuestBufferPointer<WASIAbi.Subscription>(baseAddress: .init(offset: 0), count: UInt32(subscriptions.count))
         for (index, subscription) in subscriptions.enumerated() {
-            input.write(at: UInt32(index), subscription, to: memory)
+            try input.write(at: UInt32(index), subscription, to: memory)
         }
         let output = UnsafeGuestBufferPointer<WASIAbi.Event>(baseAddress: .init(offset: 4096), count: input.count)
         var count: WASIAbi.Size = 0
         let elapsed = try ContinuousClock().measure {
             count = try wasi.poll_oneoff(subscriptions: input, events: output, memory: memory)
         }
-        return ((0..<count).map { output.read(at: $0, in: memory) }, elapsed)
+        return (try (0..<count).map { try output.read(at: $0, in: memory) }, elapsed)
     }
 
     // MARK: - Waiting
@@ -266,6 +266,30 @@ import WasmTypes
                 let (events, _) = try pollOneoff(wasi, subscriptions)
                 #expect(events == [Self.clockEvent(2), Self.clockEvent(3)])
             }
+        }
+    #endif
+
+    // MARK: - Device descriptors
+
+    #if !os(WASI) && !os(Windows)
+        @Test(.disabled(if: TestSupport.pollUnavailable, "poll is not available on this platform"))
+        func theNullDeviceIsReadyForReadingAndWriting() throws {
+            let device = try #require(FileHandle(forUpdatingAtPath: "/dev/null"))
+            let fd = device.fileDescriptor
+            let bridge = try WASIBridgeToHost(fileSystem: .host().withStdio(stdin: fd, stdout: fd, stderr: fd))
+            try bridge.runAndClose { bridge in
+                let subscriptions = [
+                    WASIAbi.Subscription(userData: 1, union: .fdRead(0)),
+                    WASIAbi.Subscription(userData: 2, union: .fdWrite(1)),
+                ]
+                let (events, _) = try pollOneoff(bridge.underlying, subscriptions)
+                #expect(
+                    events == [
+                        .init(userData: 1, error: .SUCCESS, eventType: .fdRead, fdReadWrite: .init(nBytes: 0, flags: [])),
+                        .init(userData: 2, error: .SUCCESS, eventType: .fdWrite, fdReadWrite: .init(nBytes: 0, flags: [])),
+                    ])
+            }
+            try device.close()
         }
     #endif
 }

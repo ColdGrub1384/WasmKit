@@ -4,7 +4,7 @@
 
     /// A streaming parser for WebAssembly Component Model binary format.
     /// For proposed production rules refer to https://github.com/WebAssembly/component-model/blob/7479890cb506d0f8f687595a4d41361ff8a2a194/design/mvp/Binary.md
-    public struct ComponentParser<Source: ByteStreamSource> {
+    package struct ComponentParser<Source: ByteStreamSource> {
         @usableFromInline
         var stream: ByteStream<Source>
         @usableFromInline
@@ -18,11 +18,11 @@
         @usableFromInline
         var nextParseTarget: NextParseTarget
 
-        public var offset: Int {
+        package var offset: Int {
             return stream.currentIndex
         }
 
-        public init(stream: Source, features: WasmFeatureSet = .default) {
+        package init(stream: Source, features: WasmFeatureSet = .default) {
             self.stream = ByteStream(stream)
             self.features = features
             self.nextParseTarget = .header
@@ -32,6 +32,11 @@
         internal func makeError(_ message: WasmParserError.Message) -> WasmParserError {
             return WasmParserError(message: message, offset: offset)
         }
+
+        @usableFromInline
+        internal func makeUnexpectedByteError(_ byte: UInt8, for context: String) -> WasmParserError {
+            makeError(.init("invalid leading byte (0x\(String(byte, radix: 16))) for \(context)"))
+        }
     }
 
     extension ComponentParser where Source == StaticByteStreamSource {
@@ -40,7 +45,7 @@
         /// - Parameters:
         ///   - bytes: The bytes of the WebAssembly component binary file to parse
         ///   - features: Enabled WebAssembly features for parsing
-        public init(bytes: [UInt8], features: WasmFeatureSet = .default) {
+        package init(bytes: [UInt8], features: WasmFeatureSet = .default) {
             self.init(stream: StaticByteStreamSource(bytes: bytes), features: features)
         }
     }
@@ -48,7 +53,7 @@
     // MARK: - Component Parsing Payload
 
     /// The parsed output of a component section.
-    public enum ComponentParsingPayload {
+    package enum ComponentParsingPayload {
         /// The component header with version bytes
         case header(version: [UInt8])
 
@@ -95,7 +100,7 @@
     // MARK: - Core Type Definitions (Parser-specific - depends on WasmParser types)
 
     /// A core type definition (from binary section 3).
-    public enum CoreTypeDef {
+    package enum CoreTypeDef {
         /// A core function type
         case function(FunctionType)
         /// A core module type
@@ -103,26 +108,26 @@
     }
 
     /// A core module type definition.
-    public struct CoreModuleType {
-        public var declarations: [CoreModuleDecl]
+    package struct CoreModuleType {
+        package var declarations: [CoreModuleDecl]
 
-        public init(declarations: [CoreModuleDecl]) {
+        package init(declarations: [CoreModuleDecl]) {
             self.declarations = declarations
         }
     }
 
     /// A declaration within a core module type.
-    public enum CoreModuleDecl {
+    package enum CoreModuleDecl {
         case `import`(Import)
         case type(CoreTypeDef)
-        case alias(ComponentAlias)
+        case alias(CoreAlias)
         case exportDecl(name: String, descriptor: ImportDescriptor)
     }
 
     // MARK: - Component Type Definitions (Parser-specific - depends on CoreTypeDef)
 
     /// A component type definition (from binary section 7).
-    public enum ComponentTypeDef {
+    package enum ComponentTypeDef {
         /// A defined value type
         case definedValue(ComponentDefValType)
         /// A function type
@@ -136,31 +141,31 @@
     }
 
     /// Declarations within a component type.
-    public struct ComponentTypeDecl {
-        public var declarations: [ComponentOrInstanceDecl]
+    package struct ComponentTypeDecl {
+        package var declarations: [ComponentOrInstanceDecl]
 
-        public init(declarations: [ComponentOrInstanceDecl]) {
+        package init(declarations: [ComponentOrInstanceDecl]) {
             self.declarations = declarations
         }
     }
 
     /// Declarations within an instance type.
-    public struct InstanceTypeDecl {
-        public var declarations: [InstanceDecl]
+    package struct InstanceTypeDecl {
+        package var declarations: [InstanceDecl]
 
-        public init(declarations: [InstanceDecl]) {
+        package init(declarations: [InstanceDecl]) {
             self.declarations = declarations
         }
     }
 
     /// A declaration that can appear in a component type.
-    public enum ComponentOrInstanceDecl {
+    package enum ComponentOrInstanceDecl {
         case importDecl(ComponentImportDecl)
         case instanceDecl(InstanceDecl)
     }
 
     /// A declaration that can appear in an instance type.
-    public enum InstanceDecl {
+    package enum InstanceDecl {
         case coreType(CoreTypeDef)
         case type(ComponentTypeDef)
         case alias(ComponentAlias)
@@ -180,13 +185,18 @@
             }
 
             // Version: 0x0d 0x00 (component model version 13)
-            // Layer: 0x01 0x00 (indicates component, not module)
-            let version = try stream.consume(count: 4)
-            guard version.elementsEqual([0x0d, 0x00, 0x01, 0x00]) else {
+            let version = try stream.consume(count: 2)
+            guard version.elementsEqual([0x0d, 0x00]) else {
                 throw makeError(.unknownVersion(Array(version)))
             }
 
-            return Array(version)
+            // Layer: 0x01 0x00 (indicates component, not module)
+            let layer = try stream.consume(count: 2)
+            guard layer.elementsEqual([0x01, 0x00]) else {
+                throw makeError(.unknownVersion(Array(version) + Array(layer)))
+            }
+
+            return Array(version) + Array(layer)
         }
 
         @inlinable
@@ -206,37 +216,32 @@
             return contents
         }
 
+        /// Parse a core sort discriminator.
         mutating func parseCoreSort() throws(WasmParserError) -> CoreDefSort {
             let byte = try stream.consumeAny()
-            switch byte {
-            case 0x00: return .func
-            case 0x01: return .table
-            case 0x02: return .memory
-            case 0x03: return .global
-            case 0x10: return .type
-            case 0x11: return .module
-            case 0x12: return .instance
-            default:
-                throw makeError(.malformedSectionID(byte))
+            guard let sort = CoreDefSort(rawValue: byte) else {
+                throw makeUnexpectedByteError(byte, for: "core sort")
             }
+            return sort
         }
 
+        /// Parse a component sort discriminator.
         mutating func parseSort() throws(WasmParserError) -> ComponentDefSort {
             let byte = try stream.consumeAny()
-            switch byte {
-            case 0x00:
-                let coreSort = try parseCoreSort()
-                return .core(coreSort)
-            case 0x01: return .func
-            case 0x02: return .value
-            case 0x03: return .type
-            case 0x04: return .component
-            case 0x05: return .instance
-            default:
-                throw makeError(.malformedSectionID(byte))
+            guard let sort = ComponentSortOpcode(rawValue: byte) else {
+                throw makeUnexpectedByteError(byte, for: "component sort")
+            }
+            switch sort {
+            case .core: return .core(try parseCoreSort())
+            case .function: return .func
+            case .value: return .value
+            case .type: return .type
+            case .component: return .component
+            case .instance: return .instance
             }
         }
 
+        /// Parse a sort and index pair.
         mutating func parseSortIdx() throws(WasmParserError) -> (sort: ComponentDefSort, index: UInt32) {
             let sort = try parseSort()
             let index: UInt32 = try parseUnsigned()
@@ -271,26 +276,34 @@
         }
 
         /// Parse a value type (primitive or type index).
-        mutating func parseValType() throws(WasmParserError) -> ComponentDefValType {
+        mutating func parseValType() throws(WasmParserError) -> ComponentValType {
             let byte = try stream.peek() ?? 0
-            // Check if it's a type index (non-negative SLEB128)
-            if byte < 0x64 {
-                let idx: UInt32 = try parseUnsigned()
-                return .indexed(ComponentTypeIndex(rawValue: Int(idx)))
-            } else {
+            if byte >= 0x64 && byte <= 0x7F {
                 let opcode = try stream.consumeAny()
-                return try parsePrimValTypeFromOpcode(opcode)
+                guard let primitive = ComponentPrimValType(rawValue: opcode) else {
+                    throw makeError(.malformedValueType(opcode))
+                }
+                return .primitive(primitive)
             }
+            return try .index(parseValTypeIndex(firstByte: byte))
+        }
+
+        /// Value type references use a signed 33-bit encoding of a nonnegative index.
+        mutating func parseValTypeIndex(firstByte: UInt8) throws(WasmParserError) -> ComponentTypeIndex {
+            let index = try stream.parseVarSigned33()
+            guard let index = UInt32(exactly: index) else {
+                throw makeError(.malformedValueType(firstByte))
+            }
+            return ComponentTypeIndex(index)
         }
 
         /// Parse an optional value type.
         mutating func parseOptionalValType() throws(WasmParserError) -> ComponentValType? {
             let present = try stream.consumeAny()
-            if present == 0x00 {
+            if present == OptionalMarker.absent.rawValue {
                 return nil
             } else {
-                let idx: UInt32 = try parseUnsigned()
-                return .index(ComponentTypeIndex(rawValue: Int(idx)))
+                return try parseValType()
             }
         }
 
@@ -298,17 +311,15 @@
         mutating func parseDefValType() throws(WasmParserError) -> ComponentDefValType {
             let byte = try stream.peek() ?? 0
 
-            // Check for type index first
-            if byte < 0x64 {
-                let idx: UInt32 = try parseUnsigned()
-                return .indexed(ComponentTypeIndex(rawValue: Int(idx)))
+            if byte < 0x64 || byte >= 0x80 {
+                return try .indexed(parseValTypeIndex(firstByte: byte))
             }
 
             let opcode = try stream.consumeAny()
 
             // Primitive types (0x73...0x7f and 0x64 are not in CompositeValTypeOpcode)
-            if PrimitiveValTypeOpcode(rawValue: opcode) != nil {
-                return try parsePrimValTypeFromOpcode(opcode)
+            if let primitive = ComponentPrimValType(rawValue: opcode) {
+                return .primitive(primitive)
             }
 
             guard let compositeType = CompositeValTypeOpcode(rawValue: opcode) else {
@@ -318,27 +329,30 @@
             case .record:
                 let fields = try parseVector { p throws(WasmParserError) -> ComponentRecordField in
                     let name = try p.stream.parseName()
-                    let typeIdx: UInt32 = try p.parseUnsigned()
-                    return ComponentRecordField(name: name, type: .index(ComponentTypeIndex(rawValue: Int(typeIdx))))
+                    let valType = try p.parseValType()
+                    return ComponentRecordField(name: name, type: valType)
                 }
                 return .record(fields)
 
             case .variant:
                 let cases = try parseVector { p throws(WasmParserError) -> ComponentCaseField in
                     let name = try p.stream.parseName()
-                    let typeIdx = try p.parseOptionalValType()
-                    _ = try p.stream.consumeAny()  // consume 0x00 terminator
-                    return ComponentCaseField(name: name, type: typeIdx)
+                    let valType = try p.parseOptionalValType()
+                    let terminator = try p.stream.consumeAny()
+                    guard terminator == OptionalMarker.absent.rawValue else {
+                        throw p.makeUnexpectedByteError(terminator, for: "variant case terminator")
+                    }
+                    return ComponentCaseField(name: name, type: valType)
                 }
                 return .variant(cases)
 
             case .list:
-                let elemIdx: UInt32 = try parseUnsigned()
-                return .list(.index(ComponentTypeIndex(rawValue: Int(elemIdx))))
+
+                let valType = try parseValType()
+                return .list(valType)
 
             case .tuple:
-                let typeIndices: [UInt32] = try parseVector { p throws(WasmParserError) -> UInt32 in try p.parseUnsigned() }
-                return .tuple(typeIndices.map { .index(ComponentTypeIndex(rawValue: Int($0))) })
+                return .tuple(try parseVector { p throws(WasmParserError) -> ComponentValType in try p.parseValType() })
 
             case .flags:
                 let labels = try parseVector { p throws(WasmParserError) -> String in try p.stream.parseName() }
@@ -349,79 +363,64 @@
                 return .enum(labels)
 
             case .option:
-                let someIdx: UInt32 = try parseUnsigned()
-                return .option(.index(ComponentTypeIndex(rawValue: Int(someIdx))))
+                let someType = try parseValType()
+                return .option(someType)
 
             case .result:
                 let okIdx = try parseOptionalValType()
                 let errIdx = try parseOptionalValType()
                 return .result(ok: okIdx, error: errIdx)
 
-            case .stream:
+            case .own:  // own
+                let resourceIdx: UInt32 = try parseUnsigned()
+                return .own(ComponentTypeIndex(resourceIdx))
+
+            case .borrow:  // borrow
+                let resourceIdx: UInt32 = try parseUnsigned()
+                return .borrow(ComponentTypeIndex(resourceIdx))
+
+            case .stream where features.contains(.componentModelAsync):  // stream
                 let elemIdx = try parseOptionalValType()
                 return .stream(element: elemIdx, end: nil)
 
-            case .future:
+            case .future where features.contains(.componentModelAsync):
                 let elemIdx = try parseOptionalValType()
                 return .future(elemIdx)
 
-            case .own, .borrow, .listFixed:
+            case .listFixed, .stream, .future:
                 throw makeError(.malformedValueType(opcode))
-            }
-        }
-
-        /// Parse a primitive value type from an already-consumed opcode.
-        func parsePrimValTypeFromOpcode(_ opcode: UInt8) throws(WasmParserError) -> ComponentDefValType {
-            guard let type = PrimitiveValTypeOpcode(rawValue: opcode) else {
-                throw makeError(.malformedValueType(opcode))
-            }
-
-            switch type {
-            case .bool: return .primitive(.bool)
-            case .s8: return .primitive(.s8)
-            case .u8: return .primitive(.u8)
-            case .s16: return .primitive(.s16)
-            case .u16: return .primitive(.u16)
-            case .s32: return .primitive(.s32)
-            case .u32: return .primitive(.u32)
-            case .s64: return .primitive(.s64)
-            case .u64: return .primitive(.u64)
-            case .float32: return .primitive(.float32)
-            case .float64: return .primitive(.float64)
-            case .char: return .primitive(.char)
-            case .string: return .primitive(.string)
-            case .errorContext: return .primitive(.errorContext)
             }
         }
 
         /// Parse an extern descriptor.
         mutating func parseExternDesc() throws(WasmParserError) -> ComponentExternDesc {
             let byte = try stream.consumeAny()
-            switch byte {
-            case 0x00:
+            guard let kind = ExternDescKind(rawValue: byte) else {
+                throw makeUnexpectedByteError(byte, for: "extern descriptor")
+            }
+            switch kind {
+            case .coreModule:
                 let moduleMarker = try stream.consumeAny()
-                guard moduleMarker == 0x11 else {
-                    throw makeError(.malformedSectionID(moduleMarker))
+                guard moduleMarker == CoreDefSort.module.rawValue else {
+                    throw makeUnexpectedByteError(moduleMarker, for: "core module extern descriptor")
                 }
                 let idx: UInt32 = try parseUnsigned()
                 return .coreModule(typeIndex: idx)
-            case 0x01:
+            case .function:
                 let idx: UInt32 = try parseUnsigned()
                 return .function(typeIndex: idx)
-            case 0x02:
+            case .value:
                 let bound = try parseValueBound()
                 return .value(bound)
-            case 0x03:
+            case .type:
                 let bound = try parseTypeBound()
                 return .type(bound)
-            case 0x04:
+            case .component:
                 let idx: UInt32 = try parseUnsigned()
                 return .component(typeIndex: idx)
-            case 0x05:
+            case .instance:
                 let idx: UInt32 = try parseUnsigned()
                 return .instance(typeIndex: idx)
-            default:
-                throw makeError(.malformedSectionID(byte))
             }
         }
 
@@ -434,29 +433,33 @@
                 return .eq(valueIndex: idx)
             case 0x01:
                 let valType = try parseValType()
-                return .type(valType)
+                return .type(.inlined(valType))
             default:
-                throw makeError(.malformedSectionID(byte))
+                throw makeUnexpectedByteError(byte, for: "value bound")
             }
         }
 
         /// Parse a type bound.
         mutating func parseTypeBound() throws(WasmParserError) -> ComponentTypeBound {
             let byte = try stream.consumeAny()
-            switch byte {
-            case 0x00:
+            guard let bound = TypeBoundOpcode(rawValue: byte) else {
+                throw makeUnexpectedByteError(byte, for: "type bound")
+            }
+            switch bound {
+            case .eq:
                 let idx: UInt32 = try parseUnsigned()
                 return .eq(typeIndex: idx)
-            case 0x01:
+            case .subResource:
                 return .subResource
-            default:
-                throw makeError(.malformedSectionID(byte))
             }
         }
 
-        /// Parse an import/export name with optional version suffix.
+        /// Parse an import/export name.
         mutating func parseImportExportName() throws(WasmParserError) -> String {
             let prefix = try stream.consumeAny()
+            guard prefix == 0x00 || prefix == 0x01 else {
+                throw makeError(.init("invalid import/export name prefix: 0x\(String(prefix, radix: 16))"))
+            }
             let len: UInt32 = try parseUnsigned()
             let nameBytes = try stream.consume(count: Int(len))
 
@@ -471,13 +474,7 @@
                 }
             }
 
-            // Handle version suffix if present
-            if prefix == 0x01 {
-                let suffixLen: UInt32 = try parseUnsigned()
-                // TODO: Version suffix skipped in `parseImportExportName` as not implemented yet
-                _ = try stream.consume(count: Int(suffixLen))  // Skip version suffix for now
-            }
-
+            // A 0x01 prefix is the legacy form of 0x00 and has no version suffix.
             return name
         }
     }
@@ -504,20 +501,23 @@
         mutating func parseCoreInstanceSection() throws(WasmParserError) -> [CoreInstanceDefinition] {
             try parseVector { p throws(WasmParserError) -> CoreInstanceDefinition in
                 let kind = try p.stream.consumeAny()
-                switch kind {
-                case 0x00:
+                guard let form = InstanceForm(rawValue: kind) else {
+                    throw p.makeUnexpectedByteError(kind, for: "core instance")
+                }
+                switch form {
+                case .instantiate:
                     let moduleIdx: UInt32 = try p.parseUnsigned()
                     let args = try p.parseVector { q throws(WasmParserError) -> CoreInstantiateArg in
                         let name = try q.stream.parseName()
                         let marker = try q.stream.consumeAny()
-                        guard marker == 0x12 else {
-                            throw q.makeError(.malformedSectionID(marker))
+                        guard marker == CoreDefSort.instance.rawValue else {
+                            throw q.makeUnexpectedByteError(marker, for: "core instantiate argument")
                         }
                         let instanceIdx: UInt32 = try q.parseUnsigned()
                         return CoreInstantiateArg(name: name, instanceIndex: instanceIdx)
                     }
                     return .instantiate(moduleIndex: moduleIdx, args: args)
-                case 0x01:
+                case .inlineExports:
                     let exports = try p.parseVector { q throws(WasmParserError) -> CoreInlineExport in
                         let name = try q.stream.parseName()
                         let sort = try q.parseCoreSort()
@@ -525,8 +525,6 @@
                         return CoreInlineExport(name: name, sort: sort, index: idx)
                     }
                     return .exports(exports)
-                default:
-                    throw p.makeError(.malformedSectionID(kind))
                 }
             }
         }
@@ -535,8 +533,11 @@
         mutating func parseInstanceSection() throws(WasmParserError) -> [ComponentInstanceDefinition] {
             try parseVector { p throws(WasmParserError) -> ComponentInstanceDefinition in
                 let kind = try p.stream.consumeAny()
-                switch kind {
-                case 0x00:
+                guard let form = InstanceForm(rawValue: kind) else {
+                    throw p.makeUnexpectedByteError(kind, for: "component instance")
+                }
+                switch form {
+                case .instantiate:
                     let componentIdx: UInt32 = try p.parseUnsigned()
                     let args = try p.parseVector { q throws(WasmParserError) -> ComponentInstantiateArg in
                         let name = try q.stream.parseName()
@@ -544,43 +545,20 @@
                         return ComponentInstantiateArg(name: name, sort: sort, index: idx)
                     }
                     return .instantiate(componentIndex: componentIdx, args: args)
-                case 0x01:
+                case .inlineExports:
                     let exports = try p.parseVector { q throws(WasmParserError) -> ComponentInlineExport in
                         let name = try q.parseImportExportName()
                         let (sort, idx) = try q.parseSortIdx()
                         return ComponentInlineExport(name: name, sort: sort, index: idx)
                     }
                     return .exports(exports)
-                default:
-                    throw p.makeError(.malformedSectionID(kind))
                 }
             }
         }
 
         /// Parse alias section (section 6).
         mutating func parseAliasSection() throws(WasmParserError) -> [ComponentAlias] {
-            try parseVector { p throws(WasmParserError) -> ComponentAlias in
-                let sort = try p.parseSort()
-                let targetKind = try p.stream.consumeAny()
-                let target: ComponentAliasTarget
-                switch targetKind {
-                case 0x00:
-                    let instanceIdx: UInt32 = try p.parseUnsigned()
-                    let name = try p.stream.parseName()
-                    target = .export(instanceIndex: instanceIdx, name: name)
-                case 0x01:
-                    let instanceIdx: UInt32 = try p.parseUnsigned()
-                    let name = try p.stream.parseName()
-                    target = .coreExport(instanceIndex: instanceIdx, name: name)
-                case 0x02:
-                    let count: UInt32 = try p.parseUnsigned()
-                    let idx: UInt32 = try p.parseUnsigned()
-                    target = .outer(count: count, index: idx)
-                default:
-                    throw p.makeError(.malformedSectionID(targetKind))
-                }
-                return ComponentAlias(sort: sort, target: target)
-            }
+            try parseVector { p throws(WasmParserError) -> ComponentAlias in try p.parseSingleAlias() }
         }
 
         /// Parse type section (section 7).
@@ -595,56 +573,77 @@
             let byte = try stream.peek() ?? 0
 
             // Check if it's a defined value type (primitive or composite)
-            if byte >= 0x64 || byte < 0x40 {
+            if byte >= 0x64 {
                 let valType = try parseDefValType()
                 return .definedValue(valType)
             }
 
             let opcode = try stream.consumeAny()
-            switch opcode {
-            case 0x40:  // functype
-                let params = try parseVector { p throws(WasmParserError) -> ComponentFuncType.Param in
-                    let name = try p.stream.parseName()
-                    let valType = try p.parseValType()
-                    return ComponentFuncType.Param(name: name, type: valType)
-                }
-                let resultKind = try stream.consumeAny()
-                let result: ComponentDefValType?
-                if resultKind == 0x00 {
-                    result = try parseValType()
-                } else {
-                    // 0x01 0x00 means no result
-                    _ = try stream.consumeAny()
-                    result = nil
-                }
-                return .function(ComponentFuncType(params: params, result: result))
+            switch DefinedTypeOpcode(rawValue: opcode) {
+            case .funcSync?:
+                return try parseFuncTypeBody(isAsync: false)
 
-            case 0x41:  // componenttype
+            case .funcAsync? where features.contains(.componentModelAsync):
+                return try parseFuncTypeBody(isAsync: true)
+
+            case .componentType?:
                 let decls = try parseVector { p throws(WasmParserError) -> ComponentOrInstanceDecl in
                     try p.parseComponentOrInstanceDecl(isComponent: true)
                 }
                 return .component(ComponentTypeDecl(declarations: decls))
 
-            case 0x42:  // instancetype
+            case .instanceType?:
                 let decls = try parseVector { p throws(WasmParserError) -> InstanceDecl in try p.parseInstanceDeclOnly() }
                 return .instance(InstanceTypeDecl(declarations: decls))
 
-            case 0x3f:  // resourcetype
+            case .resourceSync?:
                 _ = try stream.consumeAny()  // 0x7f rep type marker
                 let hasDtor = try stream.consumeAny()
-                let dtor: UInt32? = hasDtor == 0x01 ? try parseUnsigned() : nil
+                let dtor: UInt32? = hasDtor == OptionalMarker.present.rawValue ? try parseUnsigned() : nil
                 return .resource(destructor: dtor)
 
             default:
-                throw makeError(.malformedSectionID(opcode))
+                throw makeUnexpectedByteError(opcode, for: "component type")
+            }
+        }
+
+        /// Parse the body of a component function type (shared by sync `0x40` and async `0x43`).
+        /// The two opcodes have byte-identical paramlist/resultlist encodings; only `isAsync` differs.
+        mutating func parseFuncTypeBody(isAsync: Bool) throws(WasmParserError) -> ComponentTypeDef {
+            let params = try parseVector { p throws(WasmParserError) -> ComponentFuncType.Param in
+                let name = try p.stream.parseName()
+                let valType = try p.parseValType()
+                return ComponentFuncType.Param(name: name, type: .inlined(valType))
+            }
+            let result = try parseResultList()
+            return .function(ComponentFuncType(params: params, result: result, isAsync: isAsync))
+        }
+
+        /// Parse a component function `resultlist`: `0x00 t:<valtype>` (one result) or
+        /// `0x01 0x00` (empty named-results = no result). Shared by `parseFuncTypeBody`
+        /// and the `task.return` async canon op. Non-zero named-result counts are rejected.
+        mutating func parseResultList() throws(WasmParserError) -> ComponentDefValType? {
+            let resultKind = try stream.consumeAny()
+            guard let marker = ResultMarker(rawValue: resultKind) else {
+                throw makeUnexpectedByteError(resultKind, for: "component function results")
+            }
+            switch marker {
+            case .hasResult:
+                return try .inlined(parseValType())
+            case .namedResults:
+                let count: UInt32 = try parseUnsigned()
+                if count != 0 {
+                    throw makeError(.init("named results must be empty, got count \(count)"))
+                }
+                return nil
             }
         }
 
         /// Parse component or instance declaration.
         mutating func parseComponentOrInstanceDecl(isComponent: Bool) throws(WasmParserError) -> ComponentOrInstanceDecl {
             let kind = try stream.consumeAny()
-            switch kind {
-            case 0x03 where isComponent:
+            switch TypeDeclTag(rawValue: kind) {
+            case .import? where isComponent:
                 let name = try parseImportExportName()
                 let externDesc = try parseExternDesc()
                 return .importDecl(ComponentImportDecl(name: name, externDesc: externDesc))
@@ -662,49 +661,45 @@
 
         /// Parse instance declaration from kind byte.
         mutating func parseInstanceDecl(fromKind kind: UInt8) throws(WasmParserError) -> InstanceDecl {
-            switch kind {
-            case 0x00:
-                // core type
+            switch TypeDeclTag(rawValue: kind) {
+            case .coreType?:
                 let coreType = try parseCoreTypeDef()
                 return .coreType(coreType)
-            case 0x01:
-                // type
+            case .type?:
                 let typeDef = try parseTypeDef()
                 return .type(typeDef)
-            case 0x02:
-                // alias
+            case .alias?:
                 let alias = try parseSingleAlias()
                 return .alias(alias)
-            case 0x04:
-                // export decl
+            case .export?:
                 let name = try parseImportExportName()
                 let externDesc = try parseExternDesc()
                 return .exportDecl(ComponentExportDecl(name: name, externDesc: externDesc))
             default:
-                throw makeError(.malformedSectionID(kind))
+                throw makeUnexpectedByteError(kind, for: "instance declaration")
             }
         }
 
-        /// Parse a single alias (not in a vector).
         mutating func parseSingleAlias() throws(WasmParserError) -> ComponentAlias {
             let sort = try parseSort()
             let targetKind = try stream.consumeAny()
+            guard let targetOpcode = AliasTargetOpcode(rawValue: targetKind) else {
+                throw makeUnexpectedByteError(targetKind, for: "alias target")
+            }
             let target: ComponentAliasTarget
-            switch targetKind {
-            case 0x00:
+            switch targetOpcode {
+            case .export:
                 let instanceIdx: UInt32 = try parseUnsigned()
                 let name = try stream.parseName()
                 target = .export(instanceIndex: instanceIdx, name: name)
-            case 0x01:
+            case .coreExport:
                 let instanceIdx: UInt32 = try parseUnsigned()
                 let name = try stream.parseName()
                 target = .coreExport(instanceIndex: instanceIdx, name: name)
-            case 0x02:
+            case .outer:
                 let count: UInt32 = try parseUnsigned()
                 let idx: UInt32 = try parseUnsigned()
                 target = .outer(count: count, index: idx)
-            default:
-                throw makeError(.malformedSectionID(targetKind))
             }
             return ComponentAlias(sort: sort, target: target)
         }
@@ -712,19 +707,19 @@
         /// Parse a core type definition.
         mutating func parseCoreTypeDef() throws(WasmParserError) -> CoreTypeDef {
             let byte = try stream.peek() ?? 0
-            if byte == 0x50 {
+            if byte == DefinedTypeOpcode.coreModule.rawValue {
                 _ = try stream.consumeAny()
                 // Module type
                 let decls = try parseVector { p throws(WasmParserError) -> CoreModuleDecl in try p.parseCoreModuleDecl() }
                 return .module(CoreModuleType(declarations: decls))
-            } else if byte == 0x60 {
+            } else if byte == DefinedTypeOpcode.coreFunc.rawValue {
                 // Function type
                 _ = try stream.consumeAny()
                 let params = try parseVector { p throws(WasmParserError) -> ValueType in try p.parseCoreValueType() }
                 let results = try parseVector { p throws(WasmParserError) -> ValueType in try p.parseCoreValueType() }
                 return .function(FunctionType(parameters: params, results: results))
             } else {
-                throw makeError(.malformedSectionID(byte))
+                throw makeUnexpectedByteError(byte, for: "core type")
             }
         }
 
@@ -762,14 +757,14 @@
                 _ = try stream.consumeAny()  // 0x01 for outer
                 let count: UInt32 = try parseUnsigned()
                 let idx: UInt32 = try parseUnsigned()
-                return .alias(ComponentAlias(sort: .core(sort), target: .outer(count: count, index: idx)))
+                return .alias(CoreAlias(sort: sort, target: .outer(count: count, index: idx)))
             case 0x03:
                 // export decl
                 let name = try stream.parseName()
                 let desc = try parseCoreImportDesc()
                 return .exportDecl(name: name, descriptor: desc)
             default:
-                throw makeError(.malformedSectionID(kind))
+                throw makeUnexpectedByteError(kind, for: "core module declaration")
             }
         }
 
@@ -791,8 +786,13 @@
                 let valType = try parseCoreValueType()
                 let mutability = try parseMutability()
                 return .global(GlobalType(mutability: mutability, valueType: valType))
+            case 0x04 where features.contains(.exceptionHandling):
+                let attribute: UInt8 = try parseUnsigned()
+                guard attribute == 0 else { throw makeError(.invalidTagAttribute(attribute)) }
+                let typeIndex: UInt32 = try parseUnsigned()
+                return .tag(typeIndex)
             default:
-                throw makeError(.malformedSectionID(byte))
+                throw makeUnexpectedByteError(byte, for: "core import descriptor")
             }
         }
 
@@ -832,42 +832,98 @@
         mutating func parseCanonSection() throws(WasmParserError) -> [CanonicalDefinition] {
             try parseVector { p throws(WasmParserError) -> CanonicalDefinition in
                 let kind = try p.stream.consumeAny()
-                switch kind {
-                case 0x00:
+                let opcode = CanonOpcode(rawValue: kind)
+                switch opcode {
+                case .lift?:
                     let sortMarker = try p.stream.consumeAny()
-                    guard sortMarker == 0x00 else {
-                        throw p.makeError(.malformedSectionID(sortMarker))
+                    guard sortMarker == CoreDefSort.func.rawValue else {
+                        throw p.makeUnexpectedByteError(sortMarker, for: "canon core function sort")
                     }
                     let funcIdx: UInt32 = try p.parseUnsigned()
                     let opts = try p.parseCanonicalOptions()
                     let typeIdx: UInt32 = try p.parseUnsigned()
                     return .lift(coreFuncIndex: funcIdx, options: opts, typeIndex: typeIdx)
 
-                case 0x01:
+                case .lower?:
                     let sortMarker = try p.stream.consumeAny()
-                    guard sortMarker == 0x00 else {
-                        throw p.makeError(.malformedSectionID(sortMarker))
+                    guard sortMarker == CoreDefSort.func.rawValue else {
+                        throw p.makeUnexpectedByteError(sortMarker, for: "canon core function sort")
                     }
                     let funcIdx: UInt32 = try p.parseUnsigned()
                     let opts = try p.parseCanonicalOptions()
                     return .lower(funcIndex: funcIdx, options: opts)
 
-                case 0x02:
+                case .resourceNew?:
                     let typeIdx: UInt32 = try p.parseUnsigned()
                     return .resourceNew(typeIndex: typeIdx)
 
-                case 0x03:
+                case .resourceDrop?:
                     let typeIdx: UInt32 = try p.parseUnsigned()
                     return .resourceDrop(typeIndex: typeIdx)
 
-                case 0x04:
+                case .resourceRep?:
                     let typeIdx: UInt32 = try p.parseUnsigned()
                     return .resourceRep(typeIndex: typeIdx)
 
                 default:
-                    // Skip other canon builtins for now
-                    throw p.makeError(.malformedSectionID(kind))
+                    guard p.features.contains(.componentModelAsync), let opcode, let shape = opcode.asyncImmediateShape else {
+                        throw p.makeUnexpectedByteError(kind, for: "canon definition")
+                    }
+                    let immediates = try p.parseAsyncCanonicalImmediates(shape)
+                    return .asyncBuiltin(AsyncCanonicalBuiltin(opcode: opcode, immediates: immediates))
                 }
+            }
+        }
+
+        /// Decode the operands following a supported async canon opcode.
+        mutating func parseAsyncCanonicalImmediates(_ shape: AsyncCanonicalImmediateShape) throws(WasmParserError) -> AsyncCanonicalImmediates {
+            switch shape {
+            case .noOperands:
+                return .none
+            case .type:
+                return .type(try parseUnsigned())
+            case .typeWithOptions:
+                let typeIndex: UInt32 = try parseUnsigned()
+                return .typeWithOptions(typeIndex, options: try parseCanonicalOptions())
+            case .typeWithAsyncFlag:
+                let typeIndex: UInt32 = try parseUnsigned()
+                return .typeWithAsyncFlag(typeIndex, async: try parseFlagByte())
+            case .asyncFlag:
+                return .asyncFlag(try parseFlagByte())
+            case .cancellableFlag:
+                return .cancellableFlag(try parseFlagByte())
+            case .cancellableWithMemory:
+                let cancellable = try parseFlagByte()
+                return .cancellableWithMemory(cancellable, memoryIndex: try parseUnsigned())
+            case .resultListWithOptions:
+                return .resultListWithOptions(try parseResultList(), options: try parseCanonicalOptions())
+            case .context:
+                let valueType = try parseContextValueType()
+                return .context(valueType, slot: try parseUnsigned())
+            case .typeWithTable:
+                let typeIndex: UInt32 = try parseUnsigned()
+                return .typeWithTable(typeIndex, tableIndex: try parseUnsigned())
+            }
+        }
+
+        /// Decode a single-byte `async?`/`cancel?` flag (`0x00` = false, `0x01` = true).
+        mutating func parseFlagByte() throws(WasmParserError) -> Bool {
+            let byte = try stream.consumeAny()
+            switch byte {
+            case 0x00: return false
+            case 0x01: return true
+            default: throw makeUnexpectedByteError(byte, for: "flag")
+            }
+        }
+
+        /// Decode the core value type byte of a `context.get`/`context.set` slot
+        /// (`i32` = `0x7f`, `i64` = `0x7e`; ABI-restricted to these two).
+        mutating func parseContextValueType() throws(WasmParserError) -> CanonicalContextValueType {
+            let byte = try stream.consumeAny()
+            switch byte {
+            case 0x7f: return .i32
+            case 0x7e: return .i64
+            default: throw makeUnexpectedByteError(byte, for: "context value type")
             }
         }
 
@@ -893,18 +949,14 @@
             try parseVector { p throws(WasmParserError) -> ComponentExportDef in
                 let name = try p.parseImportExportName()
                 let (sort, idx) = try p.parseSortIdx()
-                // Parse optional extern desc
-                // 0x00 = no extern desc present
-                // 0x01-0x05 = extern desc type prefix
-                let marker = try p.stream.peek() ?? 0
+                let marker = try p.stream.consumeAny()
+                guard let ascription = OptionalMarker(rawValue: marker) else {
+                    throw p.makeUnexpectedByteError(marker, for: "export type ascription")
+                }
                 let externDesc: ComponentExternDesc?
-                if marker == 0x00 {
-                    _ = try p.stream.consumeAny()  // consume the absence marker
-                    externDesc = nil
-                } else if marker >= 0x01 && marker <= 0x05 {
-                    externDesc = try p.parseExternDesc()
-                } else {
-                    externDesc = nil
+                switch ascription {
+                case .absent: externDesc = nil
+                case .present: externDesc = try p.parseExternDesc()
                 }
                 return ComponentExportDef(name: name, sort: sort, index: idx, externDesc: externDesc)
             }
@@ -916,7 +968,7 @@
                 let valType = try p.parseValType()
                 let len: UInt32 = try p.parseUnsigned()
                 let valueBytes = try p.stream.consume(count: Int(len))
-                return ComponentValueDef(type: valType, value: Array(valueBytes))
+                return ComponentValueDef(type: .inlined(valType), value: Array(valueBytes))
             }
         }
     }
@@ -927,7 +979,7 @@
         /// Attempts to parse a chunk of the component binary stream.
         ///
         /// - Returns: A `ComponentParsingPayload` if parsing was successful, otherwise `nil`.
-        public mutating func parseNext() throws(WasmParserError) -> ComponentParsingPayload? {
+        package mutating func parseNext() throws(WasmParserError) -> ComponentParsingPayload? {
             switch nextParseTarget {
             case .header:
                 let version = try parsePreamble()

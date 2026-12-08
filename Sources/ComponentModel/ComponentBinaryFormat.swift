@@ -25,24 +25,6 @@ package enum ComponentSectionID: UInt8, Comparable {
 
 // MARK: - Value Type Opcodes
 
-/// Primitive value type opcodes (negative SLEB128 from 0x7f)
-package enum PrimitiveValTypeOpcode: UInt8 {
-    case bool = 0x7f
-    case s8 = 0x7e
-    case u8 = 0x7d
-    case s16 = 0x7c
-    case u16 = 0x7b
-    case s32 = 0x7a
-    case u32 = 0x79
-    case s64 = 0x78
-    case u64 = 0x77
-    case float32 = 0x76
-    case float64 = 0x75
-    case char = 0x74
-    case string = 0x73
-    case errorContext = 0x64
-}
-
 /// Composite value type opcodes
 package enum CompositeValTypeOpcode: UInt8 {
     case record = 0x72
@@ -143,6 +125,53 @@ package enum CanonOpcode: UInt8 {
     case threadAvailableParallelism = 0x42
 }
 
+package enum AsyncCanonicalImmediateShape {
+    case noOperands
+    case type
+    case typeWithOptions
+    case typeWithAsyncFlag
+    case asyncFlag
+    case cancellableFlag
+    case cancellableWithMemory
+    case resultListWithOptions
+    case context
+    case typeWithTable
+}
+
+extension CanonOpcode {
+    package var asyncImmediateShape: AsyncCanonicalImmediateShape? {
+        switch self {
+        case .taskCancel, .subtaskDrop, .threadIndex, .waitableSetNew, .waitableSetDrop, .waitableJoin,
+            .backpressureInc, .backpressureDec:
+            return .noOperands
+        case .streamNew, .streamDropReadable, .streamDropWritable,
+            .futureNew, .futureDropReadable, .futureDropWritable:
+            return .type
+        case .streamRead, .streamWrite, .futureRead, .futureWrite:
+            return .typeWithOptions
+        case .streamCancelRead, .streamCancelWrite, .futureCancelRead, .futureCancelWrite:
+            return .typeWithAsyncFlag
+        case .subtaskCancel:
+            return .asyncFlag
+        case .threadYield, .threadSuspend:
+            return .cancellableFlag
+        case .waitableSetWait, .waitableSetPoll:
+            return .cancellableWithMemory
+        case .taskReturn:
+            return .resultListWithOptions
+        case .contextGetI32, .contextSetI32:
+            return .context
+        case .threadNewIndirect:
+            return .typeWithTable
+        case .lift, .lower, .resourceNew, .resourceDrop, .resourceRep,
+            .backpressureSet, .errorContextNew, .errorContextDebugMessage, .errorContextDrop,
+            .threadSwitchTo, .threadResumeLater, .threadYieldTo, .threadSpawnRef,
+            .threadSpawnIndirect, .threadAvailableParallelism:
+            return nil
+        }
+    }
+}
+
 /// Canonical option tags
 package enum CanonOptionTag: UInt8 {
     case stringEncodingUtf8 = 0x00
@@ -156,17 +185,6 @@ package enum CanonOptionTag: UInt8 {
 }
 
 // MARK: - Sort Values
-
-/// Core sort values (used in aliases and extern descs)
-package enum CoreSortOpcode: UInt8 {
-    case function = 0x00
-    case table = 0x01
-    case memory = 0x02
-    case global = 0x03
-    case type = 0x10
-    case module = 0x11
-    case instance = 0x12
-}
 
 /// Component sort values (used in aliases and extern descs)
 package enum ComponentSortOpcode: UInt8 {

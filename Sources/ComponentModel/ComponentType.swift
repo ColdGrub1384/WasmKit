@@ -1,12 +1,16 @@
-public struct ComponentTypeIndex: Hashable {
+public struct ComponentTypeIndex: Hashable, Sendable {
     public init(rawValue: Int) {
         self.rawValue = UInt32(rawValue)
+    }
+
+    package init(_ rawValue: UInt32) {
+        self.rawValue = rawValue
     }
 
     public let rawValue: UInt32
 }
 
-public struct ComponentIndex: Hashable {
+package struct ComponentIndex: Hashable {
     package init(_ int: Int) {
         self.rawValue = UInt32(int)
     }
@@ -14,7 +18,7 @@ public struct ComponentIndex: Hashable {
     package let rawValue: UInt32
 }
 
-public struct ComponentInstanceIndex: Hashable {
+package struct ComponentInstanceIndex: Hashable {
     package init(_ int: Int) {
         self.rawValue = UInt32(int)
     }
@@ -22,7 +26,7 @@ public struct ComponentInstanceIndex: Hashable {
     package let rawValue: UInt32
 }
 
-public struct ComponentFuncIndex: Hashable {
+package struct ComponentFuncIndex: Hashable {
     package init(_ int: Int) {
         self.rawValue = UInt32(int)
     }
@@ -30,7 +34,7 @@ public struct ComponentFuncIndex: Hashable {
     package let rawValue: UInt32
 }
 
-public struct CoreInstanceIndex: Hashable {
+package struct CoreInstanceIndex: Hashable {
     package init(_ int: Int) {
         self.rawValue = UInt32(int)
     }
@@ -38,7 +42,7 @@ public struct CoreInstanceIndex: Hashable {
     package let rawValue: UInt32
 }
 
-public struct CoreModuleIndex: Hashable {
+package struct CoreModuleIndex: Hashable {
     package init(_ int: Int) {
         self.rawValue = UInt32(int)
     }
@@ -46,17 +50,19 @@ public struct CoreModuleIndex: Hashable {
     package let rawValue: UInt32
 }
 
-public enum CoreDefSort: String {
-    case `func`
-    case table
-    case memory
-    case global
-    case type
-    case module
-    case instance
+/// The raw value is the `core:sort` byte of the binary format.
+package enum CoreDefSort: UInt8 {
+    case `func` = 0x00
+    case table = 0x01
+    case memory = 0x02
+    case global = 0x03
+    case tag = 0x04
+    case type = 0x10
+    case module = 0x11
+    case instance = 0x12
 }
 
-public enum ComponentDefSort {
+package enum ComponentDefSort {
     case core(CoreDefSort)
     case `func`
     case value
@@ -67,27 +73,27 @@ public enum ComponentDefSort {
 
 /// Primitive value types that can be encoded inline in valtypes.
 /// Corresponds to `primvaltype` in the Component Model binary spec.
-public enum ComponentPrimValType: Hashable {
-    case bool
-    case s8
-    case s16
-    case s32
-    case s64
-    case u8
-    case u16
-    case u32
-    case u64
-    case float32
-    case float64
-    case char
-    case string
-    case errorContext
+package enum ComponentPrimValType: UInt8, Hashable {
+    case bool = 0x7f
+    case s8 = 0x7e
+    case s16 = 0x7c
+    case s32 = 0x7a
+    case s64 = 0x78
+    case u8 = 0x7d
+    case u16 = 0x7b
+    case u32 = 0x79
+    case u64 = 0x77
+    case float32 = 0x76
+    case float64 = 0x75
+    case char = 0x74
+    case string = 0x73
+    case errorContext = 0x64
 }
 
 /// A value type reference: either a type index or an inline primitive.
 /// Corresponds to `valtype` in the Component Model binary spec:
 /// `valtype ::= i:<typeidx> | pvt:<primvaltype>`
-public enum ComponentValType: Hashable {
+package enum ComponentValType: Hashable {
     case index(ComponentTypeIndex)
     case primitive(ComponentPrimValType)
 
@@ -103,10 +109,11 @@ public enum ComponentValType: Hashable {
     }
 }
 
-public enum ComponentDefValType: Hashable {
+package enum ComponentDefValType: Hashable {
     /// A value type: a type index or an inline primitive.
     case inlined(ComponentValType)
 
+    /// A list type with its element type as a valtype (primitive or indexed)
     case list(ComponentValType)
     case tuple([ComponentValType])
     case option(ComponentValType)
@@ -120,62 +127,92 @@ public enum ComponentDefValType: Hashable {
     case flags([String])
     case `enum`([String])
     case variant([ComponentCaseField])
-    case resource(destructor: ComponentFuncIndex)
+    case resource(destructor: ComponentFuncIndex?)
+
+    /// An owned handle to a resource type
+    case own(ComponentTypeIndex)
+    /// A borrowed handle to a resource type
+    case borrow(ComponentTypeIndex)
 
     /// Construct an inline-primitive value type.
-    public static func primitive(_ type: ComponentPrimValType) -> Self { .inlined(.primitive(type)) }
+    package static func primitive(_ type: ComponentPrimValType) -> Self { .inlined(.primitive(type)) }
 
     /// Construct a type-index value type.
-    public static func indexed(_ index: ComponentTypeIndex) -> Self { .inlined(.index(index)) }
+    package static func indexed(_ index: ComponentTypeIndex) -> Self { .inlined(.index(index)) }
 
     /// `true` if this is an inline-primitive value type.
     package var isPrimitive: Bool {
-        guard case .inlined(.primitive) = self else { return false }
+        guard case .inlined(.primitive(_)) = self else {
+            return false
+        }
+
         return true
+    }
+
+    package var index: ComponentTypeIndex? {
+        guard case .inlined(.index(let idx)) = self else { return nil }
+
+        return idx
+    }
+
+    /// Returns `index`, or the result of `create` when this type has none. `??` would rethrow as
+    /// `any Error` and lose the typed throw.
+    package func getOrCreateIndex<E: Error>(create: () throws(E) -> ComponentTypeIndex) throws(E) -> ComponentTypeIndex {
+        return if let index {
+            index
+        } else {
+            try create()
+        }
     }
 }
 
-public struct ComponentFuncType: Hashable {
-    public init(params: [ComponentFuncType.Param], result: ComponentDefValType?) {
+package struct ComponentFuncType: Hashable {
+    package init(params: [ComponentFuncType.Param], result: ComponentDefValType?, isAsync: Bool = false) {
         self.params = params
         self.result = result
+        self.isAsync = isAsync
     }
 
-    public struct Param: Hashable {
-        public init(name: String, type: ComponentDefValType) {
+    package struct Param: Hashable {
+        package init(name: String, type: ComponentDefValType) {
             self.name = name
             self.type = type
         }
 
-        public let name: String
-        public let type: ComponentDefValType
+        package let name: String
+        package let type: ComponentDefValType
     }
-    public let params: [Param]
-    public let result: ComponentDefValType?
+    package let params: [Param]
+    package let result: ComponentDefValType?
+
+    /// Whether this is an `async` function type (binary opcode `0x43`), as opposed to a
+    /// synchronous function type (`0x40`). Async and sync function types with identical
+    /// params/results are distinct binary types and must not be deduplicated together.
+    package let isAsync: Bool
 }
 
-public struct ComponentRecordField: Hashable {
-    public let name: String
-    public let type: ComponentValType
+package struct ComponentRecordField: Hashable {
+    package let name: String
+    package let type: ComponentValType
 
-    public init(name: String, type: ComponentValType) {
+    package init(name: String, type: ComponentValType) {
         self.name = name
         self.type = type
     }
 }
 
-public struct ComponentCaseField: Hashable {
-    public let name: String
-    public let type: ComponentValType?
+package struct ComponentCaseField: Hashable {
+    package let name: String
+    package let type: ComponentValType?
 
-    public init(name: String, type: ComponentValType?) {
+    package init(name: String, type: ComponentValType?) {
         self.name = name
         self.type = type
     }
 }
 
 /// String encoding options for the canonical ABI.
-public enum ComponentStringEncoding {
+package enum ComponentStringEncoding {
     case utf8
     case utf16
     case latin1UTF16
@@ -208,9 +245,6 @@ public indirect enum ComponentValue {
     case flags(Set<String>)
     case `enum`(String)
     case option(ComponentValue?)
-    case result(ok: ComponentValue?, error: ComponentValue?)
-
-    // Resource handles (future extension)
-    // case own(ResourceHandle)
-    // case borrow(ResourceHandle)
+    case resultOk(ComponentValue?)
+    case resultErr(ComponentValue?)
 }

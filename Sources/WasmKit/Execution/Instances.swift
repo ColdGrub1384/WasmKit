@@ -90,6 +90,10 @@ package struct InstanceEntity /* : ~Copyable */ {
 
     var instructionMapping: DebuggerInstructionMapping
 
+    #if !$Embedded
+        var dynamicLinker: DynamicLinker.WeakBox?
+    #endif
+
     static var empty: InstanceEntity {
         InstanceEntity(
             types: [],
@@ -217,6 +221,15 @@ public struct Instance {
     public var exports: Exports {
         Exports(store: store, items: handle.exports)
     }
+
+    #if !$Embedded
+        /// The dynamic linker owning the instance.
+        public var dynamicLinker: DynamicLinker? {
+            handle.withValue {
+                $0.dynamicLinker?()
+            }
+        }
+    #endif
 
     #if Disassembler
         /// Dumps the textual representation of all functions in the instance.

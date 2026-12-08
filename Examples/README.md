@@ -11,6 +11,7 @@ swift run PrintAdd
 swift run Factorial
 swift run StringPassing
 swift run WASI-Hello
+swift run DynamicLinking
 ```
 
 ## StringPassing

@@ -94,6 +94,7 @@ let package = Package(
                 "_CWasmKit",
                 "WasmParser",
                 "WasmTypes",
+                "WAT",
                 .target(
                     name: "ComponentModel",
                     condition: .when(traits: ["ComponentModel"])

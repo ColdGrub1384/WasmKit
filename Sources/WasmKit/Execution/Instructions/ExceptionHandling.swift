@@ -9,7 +9,7 @@ extension Execution {
     @inline(never)
     func throwTag(sp: Sp, pc: Pc, immediate: Instruction.ThrowTagOperand) throws -> (Pc, CodeSlot) {
         let instance = currentInstance(sp: sp)
-        let tag = instance.tags[Int(immediate.tagIndex)]
+        var tag = instance.tags[Int(immediate.tagIndex)]
         let tagType = store.value.engine.resolveType(tag.type)
         var payload: [Value] = []
         payload.reserveCapacity(tagType.parameters.count)
@@ -19,6 +19,29 @@ extension Execution {
             payload.append(value.cast(to: paramType))
             slotOffset += VReg(slotIndex: paramType.stackSlotCount)
         }
+ 
+        // Resolve imported exception tag:
+        //
+        // Dynamically linked modules can export exception tags to the root module.
+        // Because we instantiate the root module first, we create stub values for imported tags.
+        // These do not match the exported ones. Here, we check if the throwing tag is exported by a module and
+        // if it is, we throw the stub we created in DynamicLinker instead.
+
+        #if !$Embedded
+            sp.currentInstance?.withValue {
+                if let dynamicLinker = $0.dynamicLinker?() {
+                    for instance in dynamicLinker.loaded {
+                        for (name, value) in instance.exports {
+                            if case .tag(let exportedTag)  = value, exportedTag.handle.bitPattern == tag.bitPattern {
+                                tag = dynamicLinker.exceptionTags[name]?.handle ?? tag
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        #endif
+
         throw WasmKitException(tag: tag, payload: payload)
     }
 

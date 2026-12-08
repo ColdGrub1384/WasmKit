@@ -63,7 +63,7 @@ extension WASIBridgeToHost {
 
     private func makeHostFunction(_ function: WASIHostFunction<Memory>) -> Function.Implementation {
         { caller, values -> [Value] in
-            guard case .memory(let memory) = caller.instance?.export("memory") else {
+            guard let memory = caller.instance?.memory else {
                 throw WASIError(description: "Missing required \"memory\" export")
             }
             return try function.implementation(memory, values)

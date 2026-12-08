@@ -3,6 +3,7 @@ import Synchronization
 import WasmKit
 import WasmParser
 import WasmTypes
+import System
 
 /// Configuration for a process-oriented WASI Threads group.
 public struct WASIThreadsConfiguration: Sendable {
@@ -191,7 +192,7 @@ public final class WASIThreads: @unchecked Sendable {
                     // spawning store's budget bounds every thread instead of leaving spawned ones
                     // unmetered; it does not bound their total, which would need a shared counter.
                     let fuel = caller.store.fuel
-                    return [.i32(UInt32(bitPattern: spawn(Int32(bitPattern: arguments[0].i32), fuel: fuel)))]
+                    return [.i32(UInt32(bitPattern: spawn(Int32(bitPattern: arguments[0].i32), dynamicLinkerInfo: DynamicLinker.Info(caller.instance?.dynamicLinker), fuel: fuel)))]
                 }
             )
             return imports
@@ -205,14 +206,13 @@ public final class WASIThreads: @unchecked Sendable {
         processControl.terminateAfterMainReturn(code)
     }
 
-    private func spawn(_ argument: Int32, fuel: Fuel?) -> Int32 {
-        guard module.exportedFunctionType(named: "wasi_thread_start") == FunctionType(parameters: [.i32, .i32], results: []) else {
-            return -1
-        }
+    private func spawn(_ argument: Int32, dynamicLinkerInfo: DynamicLinker.Info?, fuel: Fuel?) -> Int32 {
+        // Removed the check for wasi_thread_start here: it can be exported by any of the main module's linked module
+        // Maybe we should iterate over every module?
         guard let tid = reserveThread() else { return -1 }
         guard let startup = Startup() else { return -1 }
         let result = PlatformThread.start(stackSize: configuration.nativeStackSize) { [self] in
-            runWorker(tid: tid, argument: argument, startup: startup, fuel: fuel)
+            runWorker(tid: tid, argument: argument, startup: startup, dynamicLinkerInfo: dynamicLinkerInfo, fuel: fuel)
         }
         guard result == 0 else {
             releaseThread()
@@ -238,12 +238,25 @@ public final class WASIThreads: @unchecked Sendable {
         state.withLock { $0.liveThreads -= 1 }
     }
 
-    private func runWorker(tid: Int32, argument: Int32, startup: Startup, fuel: Fuel?) {
+    private func runWorker(tid: Int32, argument: Int32, startup: Startup, dynamicLinkerInfo: DynamicLinker.Info?, fuel: Fuel?) {
         do {
             let store = Store(engine: engine)
             store.fuel = fuel
             let imports = try makeImports(store: store)
-            let instance = try module.instantiate(store: store, imports: imports)
+            let instance: Instance
+
+            let dynamicLinker: DynamicLinker? // We need to keep a strong reference during execution
+            if let dynamicLinkerInfo {
+                let result = try DynamicLinker.copying(with: dynamicLinkerInfo, tid: Int(tid), store: store, imports: imports)
+                dynamicLinker = result.linker
+                instance = result.linker.loaded.first(where: { $0.exports[function: "wasi_thread_start"] != nil }) ?? result.mainInstance
+            } else {
+                dynamicLinker = nil
+                instance = try module.instantiate(store: store, imports: imports)
+            }
+
+            defer { try? dynamicLinker?.freeTLS() }
+
             guard let entry = instance.exports[function: "wasi_thread_start"],
                 entry.type == FunctionType(parameters: [.i32, .i32], results: [])
             else {

@@ -53,7 +53,7 @@ struct ModuleImports: Sendable {
 /// by calling either ``parseWasm(bytes:features:)`` or ``parseWasm(filePath:features:)``.
 /// > Note:
 /// <https://webassembly.github.io/spec/core/syntax/modules.html#modules>
-public struct Module: Sendable {
+public struct Module: Sendable, Identifiable {
     var functions: [GuestFunction]
     let elements: [ElementSegment]
     let data: [DataSegment]
@@ -75,6 +75,11 @@ public struct Module: Sendable {
     let tagTypes: [TypeIndex]
     let features: WasmFeatureSet
     let dataCount: UInt32?
+
+    // Identifiable conformance
+    public typealias Identifier = UInt64
+    public let id: Identifier
+    nonisolated(unsafe) private static var moduleCount = PlatformMutex<Identifier>(0)
 
     init(
         types: TypeSection,
@@ -124,6 +129,9 @@ public struct Module: Sendable {
         self.tableTypes = tableTypes + tables.map(\.type)
         self.tableInitializers = tables.map(\.initializer)
         self.tagTypes = tagTypes + tags.map { $0.type }
+
+        self.id = Self.moduleCount.withLock { $0 }
+        Self.moduleCount.withLock { $0 += 1 }
     }
 
     /// Returns the function type that the given type index defines, or `nil` if the index is out of

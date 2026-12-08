@@ -499,7 +499,14 @@ package struct Run: AsyncParsableCommand {
                 {
                     try wasi.runAndClose { wasi in
                         let imports = try threads.makeImports(store: store)
-                        let moduleInstance = try module.instantiate(store: store, imports: imports)
+                        let dynamicLinker = DynamicLinker(
+                            main: module,
+                            executablePath: path,
+                            store: store,
+                            imports: imports
+                        )
+                        let moduleInstance = try dynamicLinker.instantiate()
+
                         let exitCode = try wasi.start(moduleInstance)
                         threads.mainThreadDidExit(code: exitCode)
                     }
@@ -514,7 +521,15 @@ package struct Run: AsyncParsableCommand {
                 try wasi.runAndClose { wasi in
                     var imports = Imports()
                     wasi.link(to: &imports, store: store)
-                    let moduleInstance = try module.instantiate(store: store, imports: imports)
+                    
+                    let dynamicLinker = DynamicLinker(
+                        main: module,
+                        executablePath: path,
+                        store: store,
+                        imports: imports
+                    )
+                    let moduleInstance = try dynamicLinker.instantiate()
+
                     let exitCode = try wasi.start(moduleInstance)
                     throw ExitCode(Int32(exitCode))
                 }
@@ -532,7 +547,15 @@ package struct Run: AsyncParsableCommand {
         let engine = Engine(configuration: deriveRuntimeConfiguration(), interceptor: interceptor)
         let store = Store(engine: engine)
         applyFuelBudget(to: store)
-        let instance = try module.instantiate(store: store)
+
+        let imports = Imports()
+        let dynamicLinker = DynamicLinker(
+            main: module,
+            executablePath: path,
+            store: store,
+            imports: imports
+        )
+        let instance = try dynamicLinker.instantiate()
         return (
             store,
             {

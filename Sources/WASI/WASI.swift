@@ -841,9 +841,9 @@ public struct WASIHostModule<M: GuestMemory & SendableMetatype>: Sendable {
 
 final class WASIImplementation: Sendable {
     private let args: [String]
-    private let environment: [String: String]
     private let wallClock: WallClock
     private let monotonicClock: MonotonicClock
+    internal let environment: [String: String]
     // `var` because the single-threaded PlatformMutex fallback mutates in
     // place; `nonisolated(unsafe)` because the lock, not the compiler, is what
     // makes the access safe.

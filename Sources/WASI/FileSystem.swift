@@ -149,7 +149,8 @@ extension WASIEntry {
 }
 
 /// A table that maps file descriptor to actual resource in host environment
-struct FdTable {
+struct FdTable: Sequence {
+
     private var map: [WASIAbi.Fd: FdEntry]
     private var nextFd: WASIAbi.Fd
 
@@ -202,6 +203,10 @@ struct FdTable {
         }
         map = map.filter { $0.value.asEntry().isBorrowed }
         if let firstError { throw firstError }
+    }
+
+    func makeIterator() -> [WASIAbi.Fd: FdEntry].Iterator {
+        map.makeIterator()
     }
 }
 

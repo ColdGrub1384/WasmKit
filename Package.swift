@@ -212,13 +212,15 @@ let package = Package(
             name: "WASI",
             dependencies: [
                 "WasmTypes",
+                "WasmKitDynamicLoader",
+                "WAT",
                 .target(name: "CWASIPlatform", condition: .when(platforms: [.wasi])),
             ],
             exclude: ["CMakeLists.txt"],
             swiftSettings: swiftSettings
         ),
         .target(name: "CWASIPlatform"),
-        .testTarget(name: "WASITests", dependencies: ["WASI", "WasmKitWASI"], swiftSettings: swiftSettings),
+        .testTarget(name: "WASITests", dependencies: ["WASI", "WasmKitWASI"], exclude: ["Fixtures"], swiftSettings: swiftSettings),
 
         // Component Model (CM)
 

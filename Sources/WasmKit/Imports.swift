@@ -23,7 +23,7 @@ import struct WasmParser.Import
 /// let instance = try module.instantiate(store: store, imports: imports)
 /// ```
 public struct Imports {
-    private var definitions: [String: [String: ExternalValue]] = [:]
+    package var definitions: [String: [String: ExternalValue]] = [:]
 
     /// Initializes a new instance of `Imports`.
     public init() {

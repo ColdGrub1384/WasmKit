@@ -23,6 +23,9 @@ public final class Store {
     @_spi(Fuzzing)  // Consider making this public
     public var resourceLimiter: ResourceLimiter = DefaultResourceLimiter()
 
+    /// State of a `WasmKit.DynamicLoader` instance that was initialized with this store.
+    public package(set) var dynamicLoader = DynamicLoaderState()
+
     /// The remaining fuel. `UInt64.max` means "unlimited".
     ///
     /// In a ``Cell`` so that the interpreter can charge it through its address. Unsynchronized: a

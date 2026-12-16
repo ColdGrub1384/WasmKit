@@ -14,6 +14,12 @@ package struct DylinkSection: Equatable, Sendable {
         package var isTLS: Bool { flags & 0x100 != 0 }
     }
 
+    package struct ImportInfo: Equatable, Sendable {
+        package var module: String
+        package var field: String
+        package var flags: UInt32
+    }
+
     /// Bytes of memory the module's data and bss need.
     package var memorySize: UInt32
     /// Log2 of the alignment `memorySize` bytes need.
@@ -24,10 +30,12 @@ package struct DylinkSection: Equatable, Sendable {
     package var tableAlignment: UInt32
     package var neededLibraries: [String]
     package var exports: [ExportInfo]
+    package var imports: [ImportInfo]
+    package var runtimePath: [String]
 
     package init(
         memorySize: UInt32 = 0, memoryAlignment: UInt32 = 0, tableSize: UInt32 = 0, tableAlignment: UInt32 = 0,
-        neededLibraries: [String] = [], exports: [ExportInfo] = []
+        neededLibraries: [String] = [], exports: [ExportInfo] = [], imports: [ImportInfo] = [], runtimePath: [String] = []
     ) {
         self.memorySize = memorySize
         self.memoryAlignment = memoryAlignment
@@ -35,6 +43,8 @@ package struct DylinkSection: Equatable, Sendable {
         self.tableAlignment = tableAlignment
         self.neededLibraries = neededLibraries
         self.exports = exports
+        self.imports = imports
+        self.runtimePath = runtimePath
     }
 
     /// Parses the payload of a `dylink.0` custom section.
@@ -60,6 +70,17 @@ package struct DylinkSection: Equatable, Sendable {
                     let name = try stream.parseName()
                     let flags: UInt32 = try stream.parseUnsigned()
                     return ExportInfo(name: name, flags: flags)
+                }
+            case 4:
+                imports = try stream.parseVector { (stream) throws(WasmParserError) in
+                    let module = try stream.parseName()
+                    let field = try stream.parseName()
+                    let flags: UInt32 = try stream.parseUnsigned()
+                    return ImportInfo(module: module, field: field, flags: flags)
+                }
+            case 5:
+                runtimePath = try stream.parseVector { (stream) throws(WasmParserError) in
+                    try stream.parseName()
                 }
             default:
                 _ = try stream.consume(count: size)

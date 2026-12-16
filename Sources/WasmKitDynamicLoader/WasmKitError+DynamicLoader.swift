@@ -4,8 +4,8 @@ extension WasmKitError.Message {
     static let missingFunctionTable = Self("main module neither imports nor exports __indirect_function_table")
     static let table64FunctionTable = Self("main module's __indirect_function_table is a table64, which wasm32 side modules cannot import")
     static let missingDylinkSection = Self("module has no dylink.0 section")
-    static let missingMalloc = Self("main module does not export malloc")
-    static let mallocTypeMismatch = Self("main module's malloc is not (i32) -> i32")
+    static let missingMalloc = Self("no module exports malloc")
+    static let mallocTypeMismatch = Self("module's malloc is not (i32) -> i32")
     static let freeTypeMismatch = Self("main module's free is not (i32) -> ()")
 
     static func unresolvedImports(_ names: [String]) -> Self {
@@ -28,15 +28,7 @@ extension WasmKitError.Message {
         Self("function table cannot grow by \(count) elements")
     }
 
-    static func neededLibraries(_ names: [String]) -> Self {
-        Self("side module needs shared libraries \(names.joined(separator: ", ")), which DynamicLoader does not load")
-    }
-
-    static func threadLocalExport(_ name: String) -> Self {
-        Self("side module exports thread-local symbol \(name), which DynamicLoader does not support")
-    }
-
-    static func ownDataNotI32(_ name: String) -> Self {
+     static func ownDataNotI32(_ name: String) -> Self {
         Self("GOT.mem.\(name) needs an i32 global, but the side module exports a global of another type under that name")
     }
 

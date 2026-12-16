@@ -1096,6 +1096,12 @@ public struct Memory: Equatable {
     public var byteCount: Int {
         handle.withValue { $0.byteCount }
     }
+
+    package func grow(by pageCount: Int, resourceLimiter: ResourceLimiter) throws {
+        _ = try handle.withValue {
+            try $0.grow(by: pageCount, resourceLimiter: resourceLimiter)
+        }
+    }
 }
 
 extension Memory: GuestMemory {

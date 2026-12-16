@@ -63,7 +63,7 @@ public struct Module: Sendable {
     public let imports: [Import]
     public let exports: [Export]
     public let customSections: [CustomSection]
-    let types: TypeSection
+    public let types: TypeSection
 
     let moduleImports: ModuleImports
     let importedFunctionTypes: [TypeIndex]
@@ -334,7 +334,7 @@ extension Module {
 // <https://webassembly.github.io/spec/core/syntax/modules.html#syntax-typeidx>
 
 /// Index type for function types within a module
-typealias TypeIndex = UInt32
+public typealias TypeIndex = UInt32
 /// Index type for tables within a module
 typealias FunctionIndex = UInt32
 /// Index type for tables within a module
@@ -358,7 +358,7 @@ typealias LabelIndex = UInt32
 ///
 /// This hides how the definitions are stored from the rest of the runtime, so that the storage only GC
 /// types need can be opted out later.
-struct TypeSection: Sendable {
+public struct TypeSection: Sendable {
     /// The recursive groups in the order the type section declares them.
     let recursiveGroups: [RecursiveGroup]
     /// The definitions of every group in order, so that a type index addresses one directly.
@@ -370,10 +370,10 @@ struct TypeSection: Sendable {
     }
 
     /// The number of type indices the section defines.
-    var count: Int { definitions.count }
+    public var count: Int { definitions.count }
 
     /// Resolves a type index that must name a function type.
-    func functionType(at index: TypeIndex) throws(WasmKitError) -> FunctionType {
+    public func functionType(at index: TypeIndex) throws(WasmKitError) -> FunctionType {
         guard Int(index) < definitions.count else {
             throw WasmKitError("Type index \(index) is out of range")
         }

@@ -29,6 +29,7 @@ let cliCommandsTarget = Target.target(
         "WasmKit",
         "WasmKitWASI",
         "WasmKitWASIThreads",
+        "WasmKitDynamicLoader",
         .product(name: "ArgumentParser", package: "swift-argument-parser"),
     ],
     exclude: ["CMakeLists.txt"],

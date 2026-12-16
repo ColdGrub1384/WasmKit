@@ -7,6 +7,7 @@ import WasmKitWASI
 import WasmKitWASIThreads
 import WasmParser
 import WasmTypes
+import WasmKitDynamicLoader
 
 #if os(macOS)
     import Darwin
@@ -499,7 +500,8 @@ package struct Run: AsyncParsableCommand {
                 {
                     try wasi.runAndClose { wasi in
                         let imports = try threads.makeImports(store: store)
-                        let moduleInstance = try module.instantiate(store: store, imports: imports)
+                        let dynamicLoader = try wasi.dynamicLoader(mainModule: module, store: store, imports: imports)
+                        let moduleInstance = dynamicLoader.mainInstance
                         let exitCode = try wasi.start(moduleInstance)
                         threads.mainThreadDidExit(code: exitCode)
                     }
@@ -514,7 +516,8 @@ package struct Run: AsyncParsableCommand {
                 try wasi.runAndClose { wasi in
                     var imports = Imports()
                     wasi.link(to: &imports, store: store)
-                    let moduleInstance = try module.instantiate(store: store, imports: imports)
+                    let dynamicLoader = try wasi.dynamicLoader(mainModule: module, store: store, imports: imports)
+                    let moduleInstance = dynamicLoader.mainInstance
                     let exitCode = try wasi.start(moduleInstance)
                     throw ExitCode(Int32(exitCode))
                 }

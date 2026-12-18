@@ -199,7 +199,7 @@ let package = Package(
         .target(name: "CWasmKitWASIThreads"),
         .target(
             name: "WasmKitWASIThreads",
-            dependencies: ["WasmKit", "CWasmKitWASIThreads"],
+            dependencies: ["WasmKit", "CWasmKitWASIThreads", "WasmKitDynamicLoader"],
             exclude: ["CMakeLists.txt"],
             swiftSettings: swiftSettings
         ),

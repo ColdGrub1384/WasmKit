@@ -1,6 +1,7 @@
 import CWasmKitWASIThreads
 import Synchronization
 import WasmKit
+import WasmKitDynamicLoader
 import WasmParser
 import WasmTypes
 
@@ -191,7 +192,13 @@ public final class WASIThreads: @unchecked Sendable {
                     // spawning store's budget bounds every thread instead of leaving spawned ones
                     // unmetered; it does not bound their total, which would need a shared counter.
                     let fuel = caller.store.fuel
-                    return [.i32(UInt32(bitPattern: spawn(Int32(bitPattern: arguments[0].i32), fuel: fuel)))]
+                    let sideModules = caller.store.dynamicLoader.sideModules
+                    return [.i32(UInt32(bitPattern: spawn(
+                        Int32(bitPattern: arguments[0].i32),
+                        fuel: fuel,
+                        sideModules: sideModules,
+                        runtimeModules: store.dynamicLoader.runtimeAllocatedModules
+                    )))]
                 }
             )
             return imports
@@ -205,14 +212,15 @@ public final class WASIThreads: @unchecked Sendable {
         processControl.terminateAfterMainReturn(code)
     }
 
-    private func spawn(_ argument: Int32, fuel: Fuel?) -> Int32 {
-        guard module.exportedFunctionType(named: "wasi_thread_start") == FunctionType(parameters: [.i32, .i32], results: []) else {
+    private func spawn(_ argument: Int32, fuel: Fuel?, sideModules: [Module], runtimeModules: [DynamicLoaderState.RuntimeAllocatedModule]) -> Int32 {
+        guard ([module]+sideModules+runtimeModules.map({ $0.module }))
+                .compactMap({ $0.exportedFunctionType(named: "wasi_thread_start") }).first == FunctionType(parameters: [.i32, .i32], results: []) else {
             return -1
         }
         guard let tid = reserveThread() else { return -1 }
         guard let startup = Startup() else { return -1 }
         let result = PlatformThread.start(stackSize: configuration.nativeStackSize) { [self] in
-            runWorker(tid: tid, argument: argument, startup: startup, fuel: fuel)
+            runWorker(tid: tid, argument: argument, startup: startup, fuel: fuel, sideModules: sideModules, runtimeModules: runtimeModules)
         }
         guard result == 0 else {
             releaseThread()
@@ -238,14 +246,55 @@ public final class WASIThreads: @unchecked Sendable {
         state.withLock { $0.liveThreads -= 1 }
     }
 
-    private func runWorker(tid: Int32, argument: Int32, startup: Startup, fuel: Fuel?) {
+    private func runWorker(
+        tid: Int32, argument: Int32, startup: Startup, fuel: Fuel?,
+        sideModules: [Module], runtimeModules: [DynamicLoaderState.RuntimeAllocatedModule]
+    ) {
         do {
             let store = Store(engine: engine)
             store.fuel = fuel
             let imports = try makeImports(store: store)
-            let instance = try module.instantiate(store: store, imports: imports)
-            guard let entry = instance.exports[function: "wasi_thread_start"],
-                entry.type == FunctionType(parameters: [.i32, .i32], results: [])
+            let mainInstance: Instance
+            let instances: [Instance]
+            if sideModules.count > 0 || runtimeModules.count > 0 {
+                let dynamicLoader = try DynamicLoader(
+                    store: store,
+                    mainModule: module,
+                    sideModules: sideModules,
+                    runtimeModules: runtimeModules,
+                    imports: imports,
+                    tid: Int(tid),
+                )
+                mainInstance = dynamicLoader.mainInstance
+                instances = dynamicLoader.instances
+                let malloc = instances.compactMap({ $0.exportedFunction(name: "malloc") }).first
+                let free = instances.compactMap({ $0.exportedFunction(name: "malloc") }).first
+                var i = 0
+                for instance in instances {
+                    i += 1
+                    guard instance.exportedFunction(name: "wasi_thread_start") == nil else {
+                        continue // manges its own tls
+                    }
+                    guard case .global(let size) = instance.export("__tls_size") else {
+                        continue
+                    }
+                    guard let malloc else {
+                        throw WasmKitError(message: .init("no instance exports malloc"))
+                    }
+                    let base = try malloc([size.value])
+                    defer { _ = try? free?(base) }
+                    if let initTLS = instance.exportedFunction(name: "__wasm_init_tls") {
+                        try initTLS(base)
+                    } else if case .global(let tlsBase) = instance.export("__tls_base") {
+                        try tlsBase.assign(base[0])
+                    }
+                }
+            } else {
+                mainInstance = try module.instantiate(store: store, imports: imports)
+                instances = [mainInstance]
+            }
+            guard let entry = instances.compactMap({ $0.exports[function: "wasi_thread_start"] }).first,
+                  entry.type == FunctionType(parameters: [.i32, .i32], results: [])
             else {
                 startup.failed(.init(diagnostic: "missing or incompatible wasi_thread_start export"))
                 releaseThread()

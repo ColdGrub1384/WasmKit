@@ -13,6 +13,7 @@ public struct DynamicLoader {
     /// List of all instances instantiated by the loader.
     public var instances: [Instance]
     private var modules: [Module]
+    private var memoryBases = [UInt32]()
 
     /// The main instance.
     public var mainInstance: Instance {
@@ -25,11 +26,10 @@ public struct DynamicLoader {
     private let store: Store
 
     private var imports: Imports
-    private var memoryBases: [UInt32]
 
     private let stackPointer: UInt32?
-    private let heapBase: UInt32?
-    private let heapEnd: UInt32?
+
+    private let tid: Int
 
     /// Instantiates `mainModule` and `sideModules` in `store` with `imports`.
     ///
@@ -37,10 +37,26 @@ public struct DynamicLoader {
     /// imported type and adds it to `imports`, replacing any table `imports` holds under that name. Otherwise `mainModule` must export `__indirect_function_table`.
     /// The caller runs the main module's constructors.
     public init(store: Store, mainModule: Module, sideModules: [Module] = [], imports: Imports) throws {
+        try self.init(store: store, mainModule: mainModule, sideModules: sideModules, runtimeModules: [], imports: imports, tid: 0)
+    }
+
+    package init(
+        store: Store, mainModule: Module, sideModules: [Module],
+        runtimeModules: [DynamicLoaderState.RuntimeAllocatedModule], imports: Imports, tid: Int
+    ) throws {
+        try self.init(store: store, mainModule: mainModule, sideModules: sideModules, imports: imports, tid: tid)
+        for runtimeModule in runtimeModules {
+            _ = try load(runtimeModule.module, memoryBase: runtimeModule.memoryBase)
+        }
+    }
+
+    package init(store: Store, mainModule: Module, sideModules: [Module], imports: Imports, tid: Int) throws {
         var imports = imports
 
         self.store = store
         self.imports = imports
+        self.tid = tid
+        store.dynamicLoader.tid = tid
 
         let dylink = try? Self.dylinkSection(of: mainModule)
         let modules = [mainModule]+sideModules
@@ -48,8 +64,6 @@ public struct DynamicLoader {
         var memoryBase = UInt32(0)
         var memoryBases = [memoryBase]
         var stackPointer: UInt32?
-        var heapBase: UInt32?
-        var heapEnd: UInt32?
         store.dynamicLoader.modules = modules
 
         let importedTableType = mainModule.imports.lazy.compactMap { entry -> TableType? in
@@ -73,7 +87,7 @@ public struct DynamicLoader {
         let mainInstance = try Self.instantiateAndRelocate(
             mainModule, loaded: [], dylink: dylink,
             store: store, imports: &imports, bindings: bindings,
-            memoryBase: memoryBase, table: &table, stackPointer: nil, heapBase: heapBase, heapEnd: heapEnd,
+            memoryBase: memoryBase, table: &table, stackPointer: nil,
             otherAddresses: &otherAddresses, otherFunctions: &otherFunctions
         )
 
@@ -86,7 +100,7 @@ public struct DynamicLoader {
 
         memoryBase = try Self.memoryBase(
             after: mainInstance, dylink: dylink, sideModules: sideModules,
-            stackPointer: &stackPointer, heapBase: &heapBase, heapEnd: &heapEnd
+            stackPointer: &stackPointer
         )
 
         if case .global(let stackPointerGlobal) = imports.definitions["env"]?["__stack_pointer"] {
@@ -109,7 +123,7 @@ public struct DynamicLoader {
                 sideModules, mainModule: mainModule, loaded: &instances,
                 store: store, imports: &imports, table: &table,
                 memoryBase: &memoryBase, memoryBases: &memoryBases,
-                stackPointer: stackPointer, heapBase: heapBase, heapEnd: heapEnd,
+                stackPointer: stackPointer,
                 otherAddresses: &otherAddresses, otherFunctions: &otherFunctions
             )
         } else {
@@ -120,14 +134,14 @@ public struct DynamicLoader {
         self.instances = instances
         self.memoryBases = memoryBases
         self.stackPointer = stackPointer
-        self.heapBase = heapBase
-        self.heapEnd = heapEnd
         try Self.resolve(otherAddresses: otherAddresses, instances: instances, memoryBases: memoryBases)
         try Self.resolve(otherFunctions: otherFunctions, store: store, instances: instances, table: foundTable)
 
-        for sideInstance in sideInstances {
-            if let initialize = sideInstance.exportedFunction(name: "_initialize") {
-                try initialize.invoke()
+        if tid == 0 {
+            for sideInstance in sideInstances {
+                if let initialize = sideInstance.exportedFunction(name: "_initialize") {
+                    try initialize.invoke()
+                }
             }
         }
     }
@@ -142,13 +156,23 @@ public struct DynamicLoader {
     ///   nothing, or when the main module cannot provide memory or table slots; otherwise any error from
     ///   instantiating `module` or running its initializers.
     public mutating func load(_ module: Module) throws -> Instance {
+        try load(module, memoryBase: nil)
+    }
+
+    private mutating func load(_ module: Module, memoryBase: UInt32?) throws -> Instance {
         var table: WasmKit.Table? = table
         let dylink = try Self.dylinkSection(of: module)
         let bindings = try Self.resolveImports(
             of: module, dylink: dylink,
             allModules: modules, instances: instances, imports: imports
         )
-        let allocation = try allocateMemory(size: dylink.memorySize, log2Alignment: dylink.memoryAlignment)
+        let allocation: Allocation?
+        if memoryBase == nil {
+             allocation = try allocateMemory(size: dylink.memorySize, log2Alignment: dylink.memoryAlignment)
+        } else {
+            allocation = nil
+        }
+        let memoryBase = allocation?.base ?? memoryBase ?? 0
         let instance: Instance
         var otherAddresses = [(got: WasmKit.Global, name: String, flags: UInt32)]()
         var otherFunctions = [(got: WasmKit.Global, name: String, flags: UInt32)]()
@@ -156,8 +180,7 @@ public struct DynamicLoader {
             instance = try Self.instantiateAndRelocate(
                 module, loaded: instances, dylink: dylink,
                 store: store, imports: &imports, bindings: bindings,
-                memoryBase: allocation?.base ?? 0, table: &table, stackPointer: stackPointer,
-                heapBase: heapBase, heapEnd: heapEnd,
+                memoryBase: memoryBase, table: &table, stackPointer: stackPointer,
                 otherAddresses: &otherAddresses, otherFunctions: &otherFunctions
             )
         } catch {
@@ -171,8 +194,8 @@ public struct DynamicLoader {
             try construct()
         }
         instances.append(instance)
-        memoryBases.append(allocation?.base ?? 0)
-        store.dynamicLoader.instances.append(instance)
+        memoryBases.append(memoryBase)
+        store.dynamicLoader.runtimeAllocatedModules.append(.init(module: module, memoryBase: memoryBase))
         try Self.resolve(otherAddresses: otherAddresses, instances: instances, memoryBases: memoryBases)
         if let table {
             try Self.resolve(otherFunctions: otherFunctions, store: store, instances: instances, table: table)
@@ -184,7 +207,7 @@ public struct DynamicLoader {
         _ modules: [Module], mainModule: Module, loaded: inout [Instance], store: Store,
         imports: inout Imports, table: inout WasmKit.Table?,
         memoryBase: inout UInt32, memoryBases: inout [UInt32],
-        stackPointer: UInt32?, heapBase: UInt32?, heapEnd: UInt32?,
+        stackPointer: UInt32?,
         otherAddresses: inout [(got: WasmKit.Global, name: String, flags: UInt32)],
         otherFunctions: inout [(got: WasmKit.Global, name: String, flags: UInt32)]
     ) throws -> [Instance] {
@@ -208,7 +231,7 @@ public struct DynamicLoader {
                 module, loaded: loaded, dylink: dylink,
                 store: store, imports: &imports, bindings: bindings,
                 memoryBase: memoryBase, table: &table,
-                stackPointer: stackPointer, heapBase: heapBase, heapEnd: heapEnd,
+                stackPointer: stackPointer,
                 otherAddresses: &otherAddresses, otherFunctions: &otherFunctions
             )
             if let construct = instance.exports[function: "__wasm_call_ctors"] {
@@ -224,8 +247,8 @@ public struct DynamicLoader {
             guard !overflow else {
                 throw WasmKitError(message: .allocationTooLarge(size: dylink.memorySize, log2Alignment: dylink.memoryAlignment))
             }
-            memoryBase += alignedBase
 
+            memoryBase += alignedBase
             store.dynamicLoader.instances.append(instance)
         }
 
@@ -237,7 +260,6 @@ public struct DynamicLoader {
         store: Store, imports: inout Imports,
         bindings: [Binding], memoryBase: UInt32, table: inout WasmKit.Table?,
         stackPointer: UInt32?,
-        heapBase: UInt32?, heapEnd: UInt32?,
         otherAddresses: inout [(got: WasmKit.Global, name: String, flags: UInt32)],
         otherFunctions: inout [(got: WasmKit.Global, name: String, flags: UInt32)],
     ) throws -> Instance {
@@ -246,6 +268,19 @@ public struct DynamicLoader {
             tableBase = try reserveTableSlots(table, store: store, count: dylink.tableSize, log2Alignment: dylink.tableAlignment)
         } else {
             tableBase = 1
+        }
+
+        let heapBase: UInt32?
+        let heapEnd: UInt32?
+        if case .global(let global) = loaded.compactMap({ $0.export("__heap_base") }).first {
+            heapBase = global.value.i32
+        } else {
+            heapBase = nil
+        }
+        if case .global(let global) = loaded.compactMap({ $0.export("__heap_end") }).first {
+            heapEnd = global.value.i32
+        } else {
+            heapEnd = nil
         }
 
         // Not cached across calls: guest or host code can rewrite the table between loads.
@@ -396,38 +431,24 @@ public struct DynamicLoader {
 
     private static func memoryBase(
         after instance: Instance, dylink: DylinkSection?, sideModules: [Module],
-        stackPointer: inout UInt32?, heapBase: inout UInt32?, heapEnd: inout UInt32?
+        stackPointer: inout UInt32?
     ) throws -> UInt32 {
-        if case .global(let global) = instance.export("__heap_base") { heapBase = global.value.i32 }
         if case .global(let global) = instance.export("__heap_end") {
-            heapEnd = global.value.i32
-            return heapEnd! // Use end of heap as memory base
+            return global.value.i32 // Use end of heap as memory base
         }
 
         var memoryBase: UInt32
-        if let memorySize = dylink?.memorySize, let log2Alignment = dylink?.memoryAlignment, memorySize > 0 {
-            let mask = (UInt32(1) << log2Alignment) - 1
-            let (alignedBase, overflow) = memorySize.addingReportingOverflow(mask)
-            guard !overflow else {
-                throw WasmKitError(message: .allocationTooLarge(size: memorySize, log2Alignment: log2Alignment))
-            }
-            memoryBase = alignedBase
+        if let memorySize = dylink?.memorySize {
+            memoryBase = memorySize
         } else if case .global(let global) = instance.export("__data_end") {
             memoryBase = global.value.i32
         } else {
             memoryBase = 0
         }
 
-        // Assign 16MiB of heap if not exported
-        if heapBase == nil {
-            heapBase = memoryBase
-            heapEnd = heapBase! + 16777216
-            memoryBase = heapEnd!
-        }
-
         if case .global(let global) = instance.export("__stack_pointer") { stackPointer = global.value.i32 }
 
-        // Assign stack pointer if not exported, 16KiB after the heap
+        // Assign stack pointer if not exported, 16KiB at the begining
         if stackPointer == nil {
             stackPointer = memoryBase + 65536
             memoryBase = stackPointer!

@@ -75,7 +75,7 @@
                     var imports = Imports()
                     imports.define(module: "env", name: "log_int", Function(store: store, type: .init(parameters: [.i32]), body: { caller, params in
                         loggedIntegers.withLock {
-                            $0.append(LoggedValue(tid: caller.store.dynamicLoader.tid, value: params[0].i32))
+                            $0.append(LoggedValue(tid: caller.dynamicLoader?.tid ?? 0, value: params[0].i32))
                         }
                         return []
                     }))
@@ -105,7 +105,7 @@
             )
             _ = try dynamicLoader.load(try Self.runtimeSideModule)
             try dynamicLoader.mainInstance.exportedFunction(name: "_start")!()
-            
+
             let expectedValues = [
                 (tid: 0, value: 1),
                 (tid: 0, value: 1),

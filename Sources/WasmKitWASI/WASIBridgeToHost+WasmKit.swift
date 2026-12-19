@@ -64,7 +64,7 @@ extension WASIBridgeToHost {
     private func makeHostFunction(_ function: WASIHostFunction<Memory>) -> Function.Implementation {
         { caller, values -> [Value] in
             let memory: WasmKit.Memory
-            if let mem = caller.store.dynamicLoader.memory {
+            if let mem = caller.dynamicLoader?.memory {
                 memory = mem
             } else if case .memory(let mem) = caller.instance?.export("memory") {
                 memory = mem

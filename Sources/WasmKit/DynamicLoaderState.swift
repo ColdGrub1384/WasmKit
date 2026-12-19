@@ -1,3 +1,4 @@
+/// State managed by `WasmKitDynamicLoader.DynamicLoader`.
 public struct DynamicLoaderState {
 
     package struct RuntimeAllocatedModule {
@@ -9,11 +10,30 @@ public struct DynamicLoaderState {
         }
     }
 
+    internal var instanceHandles = [InternalInstance]()
+
+    /// Memory exported or imported by the main module.
     public var memory: WasmKit.Memory?
 
-    package var tid: Int = 0
+    /// Searches for an export in all instances managed by the dynamic loader.
+    ///
+    /// - Parameters:
+    ///     - name: Name of the export.
+    ///     - store: The store instance.
+    ///
+    /// - Returns: All found exports.
+    public func exports(_ name: String, store: Store) -> [ExternalValue] {
+        let exports = instanceHandles.compactMap({ $0.exports[name] })
+        return exports.map({ ExternalValue(handle: $0, store: store) })
+    }
 
-    package var instances = [Instance]()
+    package mutating func register(instance: Instance) {
+        instanceHandles.append(instance.handle)
+    }
+
+    package init() {}
+
+    package var tid: Int = 0
 
     package var modules = [Module]()
 

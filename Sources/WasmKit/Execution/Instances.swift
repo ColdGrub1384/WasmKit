@@ -271,6 +271,14 @@ extension Instance {
     public var exportInstances: [Never] { [] }
 }
 
+extension Instance {
+
+    /// State managed by `WasmKitDynamicLoader.DynamicLoader`.
+    public var dynamicLoader: DynamicLoaderState? {
+        store.withDynamicLoader(for: self) { $0 }
+    }
+}
+
 /// Deprecated typealias for `Instance`.
 @available(*, deprecated, renamed: "Instance", message: "ModuleInstance has been renamed to Instance to match the terminology in the WebAssembly ecosystem")
 public typealias ModuleInstance = Instance

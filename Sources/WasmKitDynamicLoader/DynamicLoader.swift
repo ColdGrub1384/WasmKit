@@ -52,11 +52,12 @@ public struct DynamicLoader {
 
     package init(store: Store, mainModule: Module, sideModules: [Module], imports: Imports, tid: Int) throws {
         var imports = imports
+        var dynamicLoader = DynamicLoaderState()
 
         self.store = store
         self.imports = imports
         self.tid = tid
-        store.dynamicLoader.tid = tid
+        dynamicLoader.tid = tid
 
         let dylink = try? Self.dylinkSection(of: mainModule)
         let modules = [mainModule]+sideModules
@@ -64,7 +65,7 @@ public struct DynamicLoader {
         var memoryBase = UInt32(0)
         var memoryBases = [memoryBase]
         var stackPointer: UInt32?
-        store.dynamicLoader.modules = modules
+        dynamicLoader.modules = modules
 
         let importedTableType = mainModule.imports.lazy.compactMap { entry -> TableType? in
             guard entry.module == "env", entry.name == "__indirect_function_table", case .table(let type) = entry.descriptor else {
@@ -108,10 +109,13 @@ public struct DynamicLoader {
         }
 
         instances.append(mainInstance)
-        store.dynamicLoader.instances.append(mainInstance)
-        store.dynamicLoader.memory = Self.memory(mainInstance: mainInstance, imports: imports)
+        dynamicLoader.register(instance: mainInstance)
+        dynamicLoader.memory = Self.memory(mainInstance: mainInstance, imports: imports)
+        store.withDynamicLoader(for: mainInstance) {
+            $0 = dynamicLoader
+        }
 
-        if let stackPointer, let memory = store.dynamicLoader.memory {
+        if let stackPointer, let memory = dynamicLoader.memory {
             while Int(stackPointer) > memory.byteCount {
                 try memory.grow(by: 1, resourceLimiter: DefaultResourceLimiter())
             }
@@ -195,7 +199,9 @@ public struct DynamicLoader {
         }
         instances.append(instance)
         memoryBases.append(memoryBase)
-        store.dynamicLoader.runtimeAllocatedModules.append(.init(module: module, memoryBase: memoryBase))
+        store.withDynamicLoader(for: mainInstance) {
+            $0?.runtimeAllocatedModules.append(.init(module: module, memoryBase: memoryBase))
+        }
         try Self.resolve(otherAddresses: otherAddresses, instances: instances, memoryBases: memoryBases)
         if let table {
             try Self.resolve(otherFunctions: otherFunctions, store: store, instances: instances, table: table)
@@ -221,7 +227,7 @@ public struct DynamicLoader {
                 allModules: modules, instances: loaded, imports: imports
             )
 
-            if let memory = store.dynamicLoader.memory {
+            if let memory = loaded.compactMap({ $0.dynamicLoader }).first?.memory {
                 while (Int(memoryBase)+Int(dylink.memorySize)) > memory.byteCount {
                     try memory.grow(by: 1, resourceLimiter: DefaultResourceLimiter())
                 }
@@ -249,7 +255,10 @@ public struct DynamicLoader {
             }
 
             memoryBase += alignedBase
-            store.dynamicLoader.instances.append(instance)
+
+            store.withDynamicLoader(for: loaded.first) {
+                $0?.register(instance: instance)
+            }
         }
 
         return newInstances
@@ -282,6 +291,8 @@ public struct DynamicLoader {
         } else {
             heapEnd = nil
         }
+
+        var instance: Instance!
 
         // Not cached across calls: guest or host code can rewrite the table between loads.
         var mainFunctionSlots: [Reference: UInt32]?
@@ -336,9 +347,8 @@ public struct DynamicLoader {
             case .otherFunction(let name):
                 if entry.module == "env", case .function(let typeIndex) = entry.descriptor {
                     let type = try module.types.functionType(at: typeIndex)
-                    value = .function(Function(store: store, type: type, body: { [weak store] _, params in
-                        guard let store else { return [] }
-                        for export in store.dynamicLoader.instances.compactMap({ $0.export(name) }) {
+                    value = .function(Function(store: store, type: type, body: { _, params in
+                        for export in instance?.dynamicLoader?.exports(name, store: store) ?? [] {
                             guard case .function(let function) = export else { continue }
                             return try function.invoke(params)
                         }
@@ -370,7 +380,8 @@ public struct DynamicLoader {
             imports.define(module: entry.module, name: entry.name, value)
         }
 
-        let instance = try module.instantiate(store: store, imports: imports)
+        instance = try module.instantiate(store: store, imports: imports)
+
         if loaded.count == 0 {
             if case .table(let exportedTable) = instance.export("__indirect_function_table") {
                 table = exportedTable

@@ -75,9 +75,14 @@ struct DynamicLoaderTests {
         """#
     }
 
-    static func makeLoader(main: String = mainModule, sideModules: [String] = []) throws -> DynamicLoader {
+    static func makeLoader(main: String = mainModule, sideModules: [String] = [], store: Store? = nil) throws -> DynamicLoader {
         let parsedSideModules = try sideModules.map({ try parseWasm(bytes: wat2wasm($0)) })
-        return try DynamicLoader(store: Store(engine: Engine()), mainModule: parseWasm(bytes: wat2wasm(main)), sideModules: parsedSideModules, imports: Imports())
+        return try DynamicLoader(
+            store: store ?? Store(engine: Engine()),
+            mainModule: parseWasm(bytes: wat2wasm(main)),
+            sideModules: parsedSideModules,
+            imports: Imports()
+        )
     }
 
     static func load(_ side: String, into loader: inout DynamicLoader) throws -> Instance {
@@ -719,5 +724,23 @@ struct DynamicLoaderTests {
             throw WasmKitError(message: .init("external_symbol export not found"))
         }
         #expect(tableReference == exportAddress.reference)
+    }
+
+    @Test
+    func deallocation() throws {
+        class Box {
+            weak var value: AnyObject?
+            init(value: AnyObject?) {
+                self.value = value
+            }
+        }
+
+        var store: Store? = Store(engine: Engine())
+        var loader: DynamicLoader? = try Self.makeLoader(sideModules: [Self.sideWithData], store: store)
+        let box = Box(value: store)
+        #expect(try Self.call(loader!.mainInstance, "eight") == [.i32(8)])
+        store = nil
+        loader = nil
+        #expect(box.value == nil)
     }
 }

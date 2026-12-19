@@ -192,12 +192,12 @@ public final class WASIThreads: @unchecked Sendable {
                     // spawning store's budget bounds every thread instead of leaving spawned ones
                     // unmetered; it does not bound their total, which would need a shared counter.
                     let fuel = caller.store.fuel
-                    let sideModules = caller.store.dynamicLoader.sideModules
+                    let sideModules = caller.dynamicLoader?.sideModules ?? []
                     return [.i32(UInt32(bitPattern: spawn(
                         Int32(bitPattern: arguments[0].i32),
                         fuel: fuel,
                         sideModules: sideModules,
-                        runtimeModules: store.dynamicLoader.runtimeAllocatedModules
+                        runtimeModules: caller.dynamicLoader?.runtimeAllocatedModules ?? []
                     )))]
                 }
             )

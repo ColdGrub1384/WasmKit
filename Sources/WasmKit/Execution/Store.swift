@@ -23,9 +23,6 @@ public final class Store {
     @_spi(Fuzzing)  // Consider making this public
     public var resourceLimiter: ResourceLimiter = DefaultResourceLimiter()
 
-    /// State of a `WasmKit.DynamicLoader` instance that was initialized with this store.
-    public package(set) var dynamicLoader = DynamicLoaderState()
-
     /// The remaining fuel. `UInt64.max` means "unlimited".
     ///
     /// In a ``Cell`` so that the interpreter can charge it through its address. Unsynchronized: a
@@ -118,6 +115,30 @@ public final class Store {
         let (deadline, overflow) = wasmkit_epoch_load(epochCounter).addingReportingOverflow(ticks)
         epochDeadline.value = overflow ? .max : deadline
     }
+
+    // Dynamic loader states
+    private var dynamicLoaders = [DynamicLoaderState]()
+    package func withDynamicLoader<T>(for instance: Instance?, _ block: (inout DynamicLoaderState?) throws -> T) rethrows -> T {
+        let i = dynamicLoaders.firstIndex(where: {
+            $0.instanceHandles.contains(where: { $0 == instance?.handle })
+        })
+        var loader: DynamicLoaderState?
+        if let i {
+            loader = dynamicLoaders[i]
+        } else {
+            loader = nil
+        }
+        let res = try block(&loader)
+        if let i {
+            dynamicLoaders.remove(at: i)
+            if let loader {
+                dynamicLoaders.insert(loader, at: i)
+            }
+        } else if let loader {
+            dynamicLoaders.append(loader)
+        }
+        return res
+    }
 }
 
 extension Store: Equatable {
@@ -138,6 +159,11 @@ public struct Caller: ~Copyable {
     public var instance: Instance? {
         guard let instanceHandle else { return nil }
         return Instance(handle: instanceHandle, store: store)
+    }
+
+    /// State managed by `WasmKitDynamicLoader.DynamicLoader`.
+    public var dynamicLoader: DynamicLoaderState? {
+        store.withDynamicLoader(for: instance) { $0 }
     }
 
     /// The engine associated with the caller execution context.

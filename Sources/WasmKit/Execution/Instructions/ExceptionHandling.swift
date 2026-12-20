@@ -77,8 +77,13 @@ extension Execution {
 
             let isMatch: Bool
             if let handlerTag = handler.tag {
-                // catch / catch_ref: match by tag identity
-                isMatch = exception.hasTag(handlerTag)
+                // catch / catch_ref: match by tag identity or name
+                let dylinkMatch = store.value.withDynamicLoader(for: sp.currentInstance) {
+                    let exceptionTag = InternalTag(bitPattern: UInt(exception.tagIdentity))
+                    return exceptionTag != nil && $0?.name(of: handlerTag) == $0?.name(of: exceptionTag!)
+                }
+                let exactMatch = exception.hasTag(handlerTag)
+                isMatch = exactMatch || dylinkMatch
             } else {
                 // catch_all / catch_all_ref: always match
                 isMatch = true

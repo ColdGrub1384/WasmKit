@@ -62,6 +62,19 @@ struct DynamicLoaderTests {
           (start $trap))
         """#
 
+    /// Module exporting and throwing an exception tag.
+    static let sideWithTag = #"""
+        (module
+          (@custom "dylink.0" "")
+          (tag $my_error (param i32))
+          (export "my_error" (tag 0))
+          (func (export "throw_my_error") (result i32)
+            (i32.const 1)
+            (throw $my_error)
+          )
+        )
+    """#
+
     /// Reads the `GOT.func` entry for `name` and calls through it.
     static func sideImportingFunction(_ name: String) -> String {
         #"""
@@ -742,5 +755,38 @@ struct DynamicLoaderTests {
         store = nil
         loader = nil
         #expect(box.value == nil)
+    }
+
+    @Test
+    func catchImportedExceptionTag() throws {
+        let loader = try Self.makeLoader(
+            main: #"""
+            (module
+              (import "env" "throw_my_error" (func $throw_my_error (result i32)))
+              (tag $my_error (import "env" "my_error") (param i32))
+              (table 1 funcref)
+              (memory 1)
+              (export "memory" (memory 0))
+              (export "__indirect_function_table" (table 0))
+              (func (export "catch_my_error") (result i32)
+                (block $handler (result i32)
+                  (try_table (catch $my_error $handler)
+                    (call $throw_my_error)
+                    return
+                  )
+                  i32.const 1
+                  return
+                )
+                i32.const 1
+                return
+              )
+            )
+            """#, sideModules: [Self.sideWithTag]
+        )
+        let error = #expect(throws: WasmKitException.self) {
+            try Self.call(loader.instances[1], "throw_my_error")
+        }
+        #expect(error?.description == "wasm exception (payload: [i32(1)])")
+        #expect(try Self.call(loader.mainInstance, "catch_my_error") == [.i32(1)])
     }
 }

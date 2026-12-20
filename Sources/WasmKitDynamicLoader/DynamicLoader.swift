@@ -89,6 +89,7 @@ public struct DynamicLoader {
             mainModule, loaded: [], dylink: dylink,
             store: store, imports: &imports, bindings: bindings,
             memoryBase: memoryBase, table: &table, stackPointer: nil,
+            exceptionTags: &dynamicLoader.exceptionTags,
             otherAddresses: &otherAddresses, otherFunctions: &otherFunctions
         )
 
@@ -127,7 +128,7 @@ public struct DynamicLoader {
                 sideModules, mainModule: mainModule, loaded: &instances,
                 store: store, imports: &imports, table: &table,
                 memoryBase: &memoryBase, memoryBases: &memoryBases,
-                stackPointer: stackPointer,
+                stackPointer: stackPointer, excepetionTags: &dynamicLoader.exceptionTags,
                 otherAddresses: &otherAddresses, otherFunctions: &otherFunctions
             )
         } else {
@@ -180,11 +181,15 @@ public struct DynamicLoader {
         let instance: Instance
         var otherAddresses = [(got: WasmKit.Global, name: String, flags: UInt32)]()
         var otherFunctions = [(got: WasmKit.Global, name: String, flags: UInt32)]()
+        var exceptionTags = store.withDynamicLoader(for: mainInstance) {
+            $0?.exceptionTags ?? [:]
+        }
         do {
             instance = try Self.instantiateAndRelocate(
                 module, loaded: instances, dylink: dylink,
                 store: store, imports: &imports, bindings: bindings,
                 memoryBase: memoryBase, table: &table, stackPointer: stackPointer,
+                exceptionTags: &exceptionTags,
                 otherAddresses: &otherAddresses, otherFunctions: &otherFunctions
             )
         } catch {
@@ -201,6 +206,7 @@ public struct DynamicLoader {
         memoryBases.append(memoryBase)
         store.withDynamicLoader(for: mainInstance) {
             $0?.runtimeAllocatedModules.append(.init(module: module, memoryBase: memoryBase))
+            $0?.exceptionTags = exceptionTags
         }
         try Self.resolve(otherAddresses: otherAddresses, instances: instances, memoryBases: memoryBases)
         if let table {
@@ -214,6 +220,7 @@ public struct DynamicLoader {
         imports: inout Imports, table: inout WasmKit.Table?,
         memoryBase: inout UInt32, memoryBases: inout [UInt32],
         stackPointer: UInt32?,
+        excepetionTags: inout [String:WasmKit.Tag],
         otherAddresses: inout [(got: WasmKit.Global, name: String, flags: UInt32)],
         otherFunctions: inout [(got: WasmKit.Global, name: String, flags: UInt32)]
     ) throws -> [Instance] {
@@ -237,7 +244,7 @@ public struct DynamicLoader {
                 module, loaded: loaded, dylink: dylink,
                 store: store, imports: &imports, bindings: bindings,
                 memoryBase: memoryBase, table: &table,
-                stackPointer: stackPointer,
+                stackPointer: stackPointer, exceptionTags: &excepetionTags,
                 otherAddresses: &otherAddresses, otherFunctions: &otherFunctions
             )
             if let construct = instance.exports[function: "__wasm_call_ctors"] {
@@ -258,6 +265,7 @@ public struct DynamicLoader {
 
             store.withDynamicLoader(for: loaded.first) {
                 $0?.register(instance: instance)
+                $0?.exceptionTags = excepetionTags
             }
         }
 
@@ -269,6 +277,7 @@ public struct DynamicLoader {
         store: Store, imports: inout Imports,
         bindings: [Binding], memoryBase: UInt32, table: inout WasmKit.Table?,
         stackPointer: UInt32?,
+        exceptionTags: inout [String:WasmKit.Tag],
         otherAddresses: inout [(got: WasmKit.Global, name: String, flags: UInt32)],
         otherFunctions: inout [(got: WasmKit.Global, name: String, flags: UInt32)],
     ) throws -> Instance {
@@ -362,6 +371,20 @@ public struct DynamicLoader {
                 } else {
                     throw WasmKitError(message: .unresolvedImports([name]))
                 }
+            case .otherTag(let name):
+                let tag: WasmKit.Tag
+                if let previouslyExported = exceptionTags[name] {
+                    tag = previouslyExported
+                } else if case .tag(let exported) = loaded.map({ $0.export("tag") }).first {
+                    tag = exported
+                } else if case .tag(let typeIndex) = entry.descriptor {
+                    let type = try module.types.functionType(at: typeIndex)
+                    tag = Tag(store: store, type: type)
+                } else {
+                    throw WasmKitError(message: .unresolvedImports([name]))
+                }
+                exceptionTags[name] = tag
+                value = .tag(tag)
             case .undefined(let descriptor):
                 switch descriptor {
                 case .global(let type):
@@ -430,6 +453,7 @@ public struct DynamicLoader {
         case ownFunction(String)
         case otherAddress(String)
         case otherFunction(String)
+        case otherTag(String)
         case undefined(ImportDescriptor)
         case providedByHost
     }
@@ -570,8 +594,15 @@ public struct DynamicLoader {
         case ("env", _):
             if instances.count > 0, let mainExport = instances[0].export(entry.name).map(Binding.mainExport) {
                 return mainExport
-            } else if case .function(_) = entry.descriptor, modules.contains(where: { $0.exports.contains(where: { $0.name == entry.name }) }) {
-                return .otherFunction(entry.name)
+            } else if modules.contains(where: { $0.exports.contains(where: { $0.name == entry.name }) }) {
+                switch entry.descriptor {
+                case .function(_):
+                    return .otherFunction(entry.name)
+                case .tag(_):
+                    return .otherTag(entry.name)
+                default:
+                    return nil
+                }
             } else {
                 return nil
             }

@@ -119,8 +119,11 @@ public final class Store {
     // Dynamic loader states
     private var dynamicLoaders = [DynamicLoaderState]()
     package func withDynamicLoader<T>(for instance: Instance?, _ block: (inout DynamicLoaderState?) throws -> T) rethrows -> T {
+        try withDynamicLoader(for: instance?.handle, block)
+    }
+    package func withDynamicLoader<T>(for instance: InternalInstance?, _ block: (inout DynamicLoaderState?) throws -> T) rethrows -> T {
         let i = dynamicLoaders.firstIndex(where: {
-            $0.instanceHandles.contains(where: { $0 == instance?.handle })
+            $0.instanceHandles.contains(where: { instance != nil && $0.isSameInstance(instance!) })
         })
         var loader: DynamicLoaderState?
         if let i {

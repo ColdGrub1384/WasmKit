@@ -27,6 +27,23 @@ public struct DynamicLoaderState {
         return exports.map({ ExternalValue(handle: $0, store: store) })
     }
 
+    internal func name(of tag: InternalTag) -> String? {
+        if let name = exceptionTags.first(where: { $0.value.handle.bitPattern == tag.bitPattern })?.key {
+            return name
+        } else {
+            for instance in instanceHandles {
+                if let key = instance.exports.first(where: {
+                    if case .tag(let internalTag) = $0.value, internalTag == tag {
+                        return true
+                    } else { return false }
+                })?.key {
+                    return key
+                }
+            }
+            return nil
+        }
+    }
+
     package mutating func register(instance: Instance) {
         instanceHandles.append(instance.handle)
     }
@@ -38,6 +55,8 @@ public struct DynamicLoaderState {
     package var modules = [Module]()
 
     package var runtimeAllocatedModules = [RuntimeAllocatedModule]()
+
+    package var exceptionTags = [String:Tag]()
 
     package var sideModules: [Module] {
         if modules.count > 0 {
